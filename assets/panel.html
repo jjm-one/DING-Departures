@@ -1,0 +1,78 @@
+<!-- SPDX-License-Identifier: LGPL-3.0-only -->
+<!doctype html>
+<html lang="{{language}}">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{title}} · Ding Departures</title>
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/preview.css" />
+  <main class="simulation" data-strings="{{strings}}">
+    <nav aria-label="Navigation">
+      <a href="/">{{board}}</a>
+      <a href="/panel" aria-current="page">{{title}}</a>
+      <a href="/debug">{{diagnostics}}</a>
+    </nav>
+    <h1>{{title}}</h1>
+    <p class="lead">{{lead}}</p>
+    <div class="device">
+      <canvas id="panel" width="800" height="480"></canvas>
+    </div>
+    <div class="readout">
+      <span id="clock" class="clock">--:--:--</span>
+      <span id="badge" class="badge" hidden
+        ><span id="badge-text"></span><span class="progress"><span id="badge-bar"></span></span
+      ></span>
+      <span id="state" class="state" aria-live="polite"></span>
+    </div>
+    <div
+      id="timeline"
+      class="timeline"
+      role="slider"
+      tabindex="0"
+      aria-valuemin="0"
+      aria-valuemax="3600"
+      aria-valuenow="0"
+    >
+      <div id="ticks"></div>
+      <div id="playhead" class="playhead"></div>
+    </div>
+    <div class="timeline-scale">
+      <span id="from"></span><span id="legend" class="legend"></span><span id="until"></span>
+    </div>
+    <div class="controls">
+      <button id="play" type="button" class="primary"></button>
+      <div class="segmented" role="group" id="speeds">
+        <button type="button" data-speed="1">1×</button>
+        <button type="button" data-speed="10">10×</button>
+        <button type="button" data-speed="60">60×</button>
+      </div>
+      <button id="now" type="button"></button>
+      <label class="check"
+        ><input type="checkbox" id="windows" checked /> <span id="windows-label"></span
+      ></label>
+      <select id="model" aria-label="Panel"></select>
+      <button id="rerun" type="button"></button>
+    </div>
+    <section class="diagnostic-card">
+      <h2 id="summary-title"></h2>
+      <table id="summary"></table>
+    </section>
+    <section class="diagnostic-card">
+      <div class="log">
+        <table id="log">
+          <thead>
+            <tr>
+              <th id="h-time"></th>
+              <th id="h-kind"></th>
+              <th id="h-duration"></th>
+              <th id="h-details"></th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+    <footer>{{credits}}</footer>
+  </main>
+  <script src="/panel.js" defer></script>
+</html>

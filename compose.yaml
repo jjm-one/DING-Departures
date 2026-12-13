@@ -1,0 +1,87 @@
+# Modes, chosen with COMPOSE_PROFILES (comma-separated, any combination):
+#   web     browser board, e-paper simulation and diagnostics (port 8080)
+#   panel   the Waveshare e-paper panel on a Raspberry Pi
+#   public  the installable public web app (port 8090)
+# The collector runs whenever web or panel does.
+x-hardening: &hardening
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 64
+
+services:
+  collector:
+    <<: *hardening
+    # Feeds the web board and the panel; the public web app asks DING
+    # itself and needs no collector.
+    profiles: [web, panel]
+    image: ${DING_IMAGE_PREFIX:-ghcr.io/jjm-one/ding-departures}-collector:${DING_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    volumes:
+      - board-data:/data
+      - type: bind
+        source: ${STATIONS_FILE:-./stations.json}
+        target: /config/stations.json
+        read_only: true
+        bind:
+          create_host_path: false
+
+  web:
+    <<: *hardening
+    profiles: [web]
+    image: ${DING_IMAGE_PREFIX:-ghcr.io/jjm-one/ding-departures}-web:${DING_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    depends_on: [collector]
+    # The published address decides who can reach the board:
+    # 127.0.0.1 = this host only, 0.0.0.0 = every interface (LAN).
+    ports:
+      - "${WEB_PUBLISH:-127.0.0.1:8080}:8080"
+    environment:
+      WEB_ALLOWED_HOSTS: ${WEB_ALLOWED_HOSTS:-}
+      WEB_PREVIEW: ${WEB_PREVIEW:-panel}
+    volumes:
+      - board-data:/data:ro
+      # Read-only: the diagnostics show the panel service's status file.
+      - panel-state:/panel:ro
+
+  public-web:
+    <<: *hardening
+    profiles: [public]
+    image: ${DING_IMAGE_PREFIX:-ghcr.io/jjm-one/ding-departures}-public-web:${DING_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    # Serve it behind a reverse proxy with HTTPS: browsers install the app
+    # and keep it offline only over HTTPS (or on localhost).
+    ports:
+      - "${PUBLIC_WEB_PUBLISH:-127.0.0.1:8090}:8090"
+    environment:
+      PUBLIC_WEB_PROXY: ${PUBLIC_WEB_PROXY:-direct}
+      PUBLIC_WEB_TRUSTED_PROXIES: ${PUBLIC_WEB_TRUSTED_PROXIES:-}
+
+  spi:
+    <<: *hardening
+    profiles: [panel]
+    image: ${DING_IMAGE_PREFIX:-ghcr.io/jjm-one/ding-departures}-spi:${DING_IMAGE_TAG:-latest}
+    restart: "on-failure:3"
+    stop_grace_period: 200s
+    network_mode: none
+    depends_on: [collector]
+    environment:
+      EPD_PANEL: ${EPD_PANEL:-waveshare-7.5-b-v2}
+      EPD_REFRESH: ${EPD_REFRESH:-auto}
+      EPD_INTERVAL_SECONDS: ${EPD_INTERVAL_SECONDS:-}
+      EPD_RESET_GPIO: ${EPD_RESET_GPIO:-17}
+      EPD_DC_GPIO: ${EPD_DC_GPIO:-25}
+      EPD_BUSY_GPIO: ${EPD_BUSY_GPIO:-24}
+      EPD_POWER_GPIO: ${EPD_POWER_GPIO:-18}
+      EPD_BUTTON_GPIO: ${EPD_BUTTON_GPIO:-none}
+    devices:
+      - "${EPD_SPI_DEVICE:-/dev/spidev0.0}:/dev/epd-spi:rw"
+      - "${EPD_GPIO_DEVICE:-/dev/gpiochip0}:/dev/epd-gpio:rw"
+    volumes:
+      - board-data:/data:ro
+      - panel-state:/panel
+
+volumes:
+  board-data:
+  panel-state:

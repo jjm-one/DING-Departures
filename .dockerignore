@@ -1,0 +1,17 @@
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!assets/
+!assets/**
+!LICENSE
+!COPYING
+!THIRD_PARTY.md
+!licenses/
+!licenses/**
+!scripts/
+!scripts/collect-licenses.sh
+!scripts/build-app.sh
+!app/
+!app/**

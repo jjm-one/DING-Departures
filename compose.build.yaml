@@ -1,0 +1,30 @@
+# Select local Dockerfile targets while retaining the profiles and settings in compose.yaml.
+services:
+  collector:
+    image: ding-departures-collector:local
+    pull_policy: build
+    build:
+      context: .
+      target: collector
+      args: { SERVICE: collector }
+  web:
+    image: ding-departures-web:local
+    pull_policy: build
+    build:
+      context: .
+      target: web
+      args: { SERVICE: web }
+  spi:
+    image: ding-departures-spi:local
+    pull_policy: build
+    build:
+      context: .
+      target: spi
+      args: { SERVICE: spi }
+  public-web:
+    image: ding-departures-public-web:local
+    pull_policy: build
+    build:
+      context: .
+      target: public-web
+      args: { SERVICE: public-web }

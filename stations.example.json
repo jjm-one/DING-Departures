@@ -1,0 +1,44 @@
+{
+  "schema": "ding-departures.stations",
+  "version": 1,
+  "display": {
+    "language": "de",
+    "palette": "tricolor",
+    "rotation_seconds": 20,
+    "panel": {
+      "switch_seconds": null,
+      "sort": true
+    }
+  },
+  "stations": [
+    {
+      "id": "de:08421:1350",
+      "name": "Ulm · Ehinger Tor",
+      "lines": {},
+      "default": true,
+      "leave_in": {
+        "minutes": 5,
+        "walk_lead_minutes": 5,
+        "enabled": true,
+        "too_late": "remove"
+      }
+    },
+    {
+      "id": "de:08421:1019",
+      "name": null,
+      "lines": {
+        "2": ["Kuhberg"],
+        "5": [],
+        "N*": [],
+        "*": ["Universität Süd"]
+      },
+      "default": false,
+      "leave_in": {
+        "minutes": 8,
+        "walk_lead_minutes": 10,
+        "enabled": false,
+        "too_late": "keep"
+      }
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+<!-- SPDX-License-Identifier: LGPL-3.0-only -->
+<!doctype html>
+<html lang="{{language}}">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{title}} · Ding Departures</title>
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/preview.css" />
+  <main>
+    <nav aria-label="{{navigation}}">
+      <a href="/" aria-current="page">{{board}}</a>
+      <a href="/panel">{{simulation}}</a>
+      <a href="/debug">{{diagnostics}}</a>
+    </nav>
+    <img id="frame" src="/api/v1/frame" width="800" height="480" alt="{{alt}}" />
+    <footer>
+      <a href="/api/v1/dataset">{{dataset}}</a>
+      {{credits}}
+    </footer>
+  </main>
+  <script src="/preview.js" defer></script>
+</html>

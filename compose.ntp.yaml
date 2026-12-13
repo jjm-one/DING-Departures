@@ -1,0 +1,19 @@
+# Make the host time synchronization marker available to the local display services.
+x-ntp: &ntp
+  type: bind
+  source: /run/systemd/timesync
+  target: /host-time
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  collector:
+    volumes:
+      - *ntp
+  web:
+    volumes:
+      - *ntp
+  spi:
+    volumes:
+      - *ntp

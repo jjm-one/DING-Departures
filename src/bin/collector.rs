@@ -1,0 +1,466 @@
+// SPDX-FileCopyrightText: 2026 DING Station Display contributors
+// SPDX-License-Identifier: LGPL-3.0-only
+
+//! The collector: fetches departures from DING for every configured stop,
+//! falls back to the offline timetable, and writes the dataset the web and
+//! panel services draw.
+//!
+//! It polls each stop adaptively (more often shortly before you need to
+//! leave), backs off when DING fails or throttles, and refreshes the offline
+//! timetable daily. `--health` reports on the dataset it wrote.
+
+use anyhow::{Context, Result};
+use chrono::{TimeDelta, Utc};
+use ding_departures::{
+    config::{SETTINGS_PATH, Settings, Station, clock_ready},
+    feed,
+    health::{self, RequestLog},
+    model::{
+        Board, DATA_SCHEMA, DATA_VERSION, Departure, Pull, Snapshot, Source, Time, TimetableStatus,
+    },
+    storage,
+    timetable::{self, Cache, Schedule},
+};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, TryRecvError},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn path(variable: &str, fallback: &str) -> PathBuf {
+    env::var_os(variable)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(fallback))
+}
+
+/// Chooses a polling interval from the next usable departure and walking time.
+fn poll_seconds(rows: &[Departure], now: Time, walk: Option<u16>) -> u64 {
+    let ride = rows
+        .iter()
+        .filter(|row| !row.cancelled)
+        .map(|row| (row.effective() - now).num_seconds())
+        .filter(|seconds| *seconds > 0);
+    let minutes = i64::from(walk.unwrap_or(0)) * 60;
+    let mut due = 300;
+    for seconds in ride {
+        let target = seconds - minutes;
+        if (0..=300).contains(&target) {
+            return 30;
+        }
+        if target > 300 {
+            due = due.min((target - 300).max(30));
+        }
+        if seconds <= 2100 {
+            due = due.min(90);
+        } else {
+            due = due.min((seconds - 2100).max(30));
+        }
+    }
+    due as u64
+}
+
+/// Builds a station board from the cached timetable or an unavailable status.
+fn offline(
+    station: &Station,
+    walk: Option<u16>,
+    schedule: Option<&Schedule>,
+    now: Time,
+    pull: Pull,
+) -> Board {
+    let (lines, departures) = schedule
+        .map(|schedule| schedule.upcoming(station, now))
+        .unwrap_or_default();
+    Board {
+        id: station.id.clone(),
+        name: station
+            .title(schedule.map(|schedule| schedule.name.as_str()))
+            .to_owned(),
+        walk_minutes: walk,
+        walk_lead_minutes: station.walk_lead_minutes(),
+        too_late: station.too_late(),
+        source: if schedule.is_some() {
+            Source::Timetable
+        } else {
+            Source::Unavailable
+        },
+        stale_at: now + TimeDelta::minutes(2),
+        timetable_through: schedule.map(|schedule| schedule.ends),
+        lines,
+        departures,
+        notices: Vec::new(),
+        pull,
+    }
+}
+
+/// Updates the dataset timestamps and timetable status before the atomic write.
+fn save(
+    data_path: &Path,
+    snapshot: &mut Snapshot,
+    cache: &Cache,
+    status: &TimetableStatus,
+) -> Result<()> {
+    snapshot.updated_at = Utc::now();
+    snapshot.timetable = TimetableStatus {
+        checked_at: cache.checked_at,
+        cached_stops: cache.stations.len(),
+        ..status.clone()
+    };
+    storage::write_json(data_path, snapshot)
+}
+
+fn main() -> Result<()> {
+    if health::requested() {
+        let snapshot = storage::snapshot(&path("BOARD_DATASET", storage::DATASET)).ok();
+        health::exit_with(&health::collector(snapshot.as_ref(), Utc::now()));
+    }
+    if ding_departures::print_version()? {
+        return Ok(());
+    }
+    let config = Settings::load(&path("BOARD_CONFIG", SETTINGS_PATH))?;
+    if !clock_ready() {
+        eprintln!("Waiting for the Pi host to synchronize its clock");
+        while !clock_ready() {
+            thread::sleep(Duration::from_secs(2));
+        }
+    }
+    let data_path = path("BOARD_DATASET", storage::DATASET);
+    let cache_path = path("BOARD_TIMETABLE", storage::TIMETABLE);
+    if let Some(parent) = data_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = cache_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut cache = Cache::load(&cache_path);
+    let mut ids: Vec<_> = config
+        .stations
+        .iter()
+        .map(|station| station.id.clone())
+        .collect();
+    ids.sort_unstable();
+    let client = feed::client().context("building HTTPS client")?;
+    let previous = storage::snapshot(&data_path).ok();
+    let start = Utc::now();
+    let tick = Instant::now();
+    let mut due: Vec<_> = (0..config.stations.len())
+        .map(|index| tick + Duration::from_secs(index as u64 * 2))
+        .collect();
+    let boards = config
+        .stations
+        .iter()
+        .map(|station| {
+            let succeeded_at = previous
+                .as_ref()
+                .and_then(|data| data.boards.iter().find(|board| board.id == station.id))
+                .and_then(|board| board.pull.succeeded_at);
+            offline(
+                station,
+                station.effective_walk_minutes(),
+                cache.stations.get(&station.id),
+                start,
+                Pull {
+                    succeeded_at,
+                    ..Pull::default()
+                },
+            )
+        })
+        .collect();
+    let mut snapshot = Snapshot {
+        schema: DATA_SCHEMA.into(),
+        version: DATA_VERSION,
+        language: config.display.language,
+        palette: config.display.palette,
+        rotation_seconds: config.display.rotation_seconds,
+        panel: config.display.panel,
+        default_board: config
+            .stations
+            .iter()
+            .position(|station| station.default)
+            .unwrap_or(0),
+        started_at: start,
+        updated_at: start,
+        timetable: TimetableStatus::default(),
+        boards,
+        requests: Default::default(),
+    };
+    let mut next_cache = tick;
+    let mut next_offline = tick;
+    let mut network_available = tick;
+    let mut status = TimetableStatus::default();
+    let mut requests = RequestLog::default();
+    let mut job = None::<mpsc::Receiver<Result<Cache>>>;
+    save(&data_path, &mut snapshot, &cache, &status)?;
+    loop {
+        let mut changed = false;
+        if let Some(receiver) = &job {
+            let finished = match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err(anyhow::anyhow!("timetable worker stopped")))
+                }
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = finished {
+                job = None;
+                changed = true;
+                status.fetching = false;
+                match result {
+                    Ok(incoming) => {
+                        cache = incoming;
+                        let through = cache.stations.values().map(|s| s.ends).max();
+                        eprintln!(
+                            "Offline timetable checked: {} stops, valid through {}",
+                            cache.stations.len(),
+                            through.map_or_else(|| "—".into(), |date| date.to_string())
+                        );
+                        status.error = None;
+                        status.consecutive_failures = 0;
+                        // Re-evaluated right below against the new check time.
+                        next_cache = Instant::now();
+                        next_offline = Instant::now();
+                    }
+                    Err(error) => {
+                        status.consecutive_failures = status.consecutive_failures.saturating_add(1);
+                        let delay = timetable::retry_delay(status.consecutive_failures);
+                        eprintln!(
+                            "GTFS refresh failed ({} in a row), retry in {} min: {error:#}",
+                            status.consecutive_failures,
+                            delay.as_secs() / 60
+                        );
+                        status.error = Some(format!("GTFS refresh failed: {error:#}"));
+                        status.next_check_at = Some(Utc::now() + TimeDelta::from_std(delay)?);
+                        next_cache = Instant::now() + delay;
+                    }
+                }
+            }
+        }
+        let tick = Instant::now();
+        if job.is_none() && tick >= next_cache {
+            let wait = cache.due_in(&ids, Utc::now());
+            if !wait.is_zero() {
+                // Wake at least hourly to re-check against the wall clock.
+                next_cache = tick + wait.min(timetable::RECHECK_LIMIT);
+                let interval = TimeDelta::from_std(timetable::REFRESH_INTERVAL)?;
+                let next_check_at = cache.checked_at.map(|checked| checked + interval);
+                changed |= status.next_check_at != next_check_at;
+                status.next_check_at = next_check_at;
+            } else {
+                let (sender, receiver) = mpsc::sync_channel(1);
+                let (client, path, cached, ids) = (
+                    client.clone(),
+                    cache_path.clone(),
+                    cache.clone(),
+                    ids.clone(),
+                );
+                thread::spawn(move || {
+                    let _ = sender.send(timetable::refresh(&client, &path, &cached, &ids));
+                });
+                job = Some(receiver);
+                status.fetching = true;
+                status.next_check_at = None;
+                changed = true;
+            }
+        }
+        let renew_offline = tick >= next_offline;
+        if renew_offline {
+            next_offline = tick + Duration::from_secs(30);
+        }
+        for (index, station) in config.stations.iter().enumerate() {
+            let schedule = cache.stations.get(&station.id);
+            let walk = station.effective_walk_minutes();
+            let tick = Instant::now();
+            let board = &mut snapshot.boards[index];
+            if tick < due[index].max(network_available) {
+                let now = Utc::now();
+                if (renew_offline && board.source != Source::Ding)
+                    || (board.source == Source::Ding && now >= board.stale_at)
+                {
+                    *board = offline(station, walk, schedule, now, board.pull.clone());
+                    changed = true;
+                }
+                continue;
+            }
+            let mut pull = board.pull.clone();
+            pull.attempts += 1;
+            pull.attempted_at = Some(Utc::now());
+            let payload = feed::request(&client, station, config.display.language);
+            let now = Utc::now();
+            let result =
+                payload.and_then(|payload| feed::parse(&payload, station, now).map_err(Into::into));
+            pull.elapsed_ms = Some(tick.elapsed().as_millis() as u64);
+            requests.record(now, result.is_ok());
+            let interval;
+            match result {
+                Ok(live) => {
+                    let scheduled;
+                    let rows = if live.departures.is_empty() && schedule.is_some() {
+                        scheduled = schedule
+                            .map(|schedule| schedule.upcoming(station, now).1)
+                            .unwrap_or_default();
+                        &scheduled
+                    } else {
+                        &live.departures
+                    };
+                    interval = poll_seconds(rows, now, walk);
+                    pull.succeeded_at = Some(now);
+                    pull.successes += 1;
+                    pull.consecutive_failures = 0;
+                    pull.error = None;
+                    *board = Board {
+                        id: station.id.clone(),
+                        name: station.title(live.name.as_deref()).to_owned(),
+                        walk_minutes: walk,
+                        walk_lead_minutes: station.walk_lead_minutes(),
+                        too_late: station.too_late(),
+                        source: Source::Ding,
+                        stale_at: now + TimeDelta::seconds((interval + 60) as i64),
+                        timetable_through: schedule.map(|schedule| schedule.ends),
+                        lines: live.lines,
+                        departures: live.departures,
+                        notices: live.notices,
+                        pull,
+                    };
+                    network_available = Instant::now() + Duration::from_secs(1);
+                }
+                Err(failure) => {
+                    pull.consecutive_failures = pull.consecutive_failures.saturating_add(1);
+                    let backoff = (60u64 << (pull.consecutive_failures - 1).min(4)).min(900);
+                    interval = backoff.max(
+                        failure
+                            .retry_after
+                            .unwrap_or_default()
+                            .as_secs()
+                            .min(7 * 86400),
+                    );
+                    network_available = Instant::now()
+                        + Duration::from_secs(if failure.throttle { interval } else { 1 });
+                    eprintln!("{}: {}; retry in {interval}s", station.id, failure.message);
+                    pull.error = Some(failure.message);
+                    *board = offline(station, walk, schedule, now, pull);
+                }
+            }
+            due[index] = Instant::now() + Duration::from_secs(interval);
+            board.pull.next_at = Some(now + TimeDelta::seconds(interval as i64));
+            changed = true;
+        }
+        if changed {
+            snapshot.requests = requests.stats(Utc::now());
+            save(&data_path, &mut snapshot, &cache, &status)?;
+        }
+        let mut wake = due
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(tick)
+            .max(network_available);
+        if snapshot
+            .boards
+            .iter()
+            .any(|board| board.source != Source::Ding)
+        {
+            wake = wake.min(next_offline);
+        }
+        let wall_now = Utc::now();
+        for board in snapshot
+            .boards
+            .iter()
+            .filter(|board| board.source == Source::Ding)
+        {
+            let until_stale = (board.stale_at - wall_now).to_std().unwrap_or_default();
+            wake = wake.min(Instant::now() + until_stale);
+        }
+        wake = wake.min(if job.is_some() {
+            Instant::now() + Duration::from_secs(1)
+        } else {
+            next_cache
+        });
+        thread::sleep(
+            wake.saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(100)),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn adaptive_polling_uses_leave_by_when_enabled() {
+        let now = Utc::now();
+        let row = |minutes| Departure {
+            line: "2".into(),
+            destination: "Ulm".into(),
+            platform: "A".into(),
+            vehicle: None,
+            planned_at: now + TimeDelta::minutes(minutes),
+            predicted_at: None,
+            cancelled: false,
+        };
+        assert_eq!(poll_seconds(&[row(8)], now, Some(4)), 30);
+        assert_eq!(poll_seconds(&[row(8)], now, None), 90);
+        assert_eq!(poll_seconds(&[row(50)], now, None), 300);
+    }
+
+    fn departure(now: Time, seconds: i64, cancelled: bool) -> Departure {
+        Departure {
+            line: "2".into(),
+            destination: "Ulm".into(),
+            platform: "A".into(),
+            vehicle: None,
+            planned_at: now + TimeDelta::seconds(seconds),
+            predicted_at: None,
+            cancelled,
+        }
+    }
+
+    #[test]
+    fn polling_slows_down_when_nothing_is_due() {
+        let now = Utc::now();
+        // Nothing upcoming, or only cancelled and past trips: five minutes.
+        assert_eq!(poll_seconds(&[], now, Some(5)), 300);
+        let ignored = [departure(now, -60, false), departure(now, 120, true)];
+        assert_eq!(poll_seconds(&ignored, now, Some(5)), 300);
+        // A departure just beyond 35 minutes: poll again when it enters the window.
+        assert_eq!(
+            poll_seconds(&[departure(now, 36 * 60, false)], now, None),
+            60
+        );
+        // Leaving time 7 minutes ahead: wake when it is 5 minutes ahead.
+        assert_eq!(
+            poll_seconds(&[departure(now, 12 * 60, false)], now, Some(5)),
+            90
+        );
+        assert_eq!(
+            poll_seconds(&[departure(now, 9 * 60, false)], now, Some(5)),
+            30
+        );
+        // The soonest departure decides.
+        let rows = [
+            departure(now, 50 * 60, false),
+            departure(now, 20 * 60, false),
+        ];
+        assert_eq!(poll_seconds(&rows, now, None), 90);
+        // Without a walk, a departure within five minutes is urgent itself.
+        assert_eq!(
+            poll_seconds(&[departure(now, 4 * 60, false)], now, None),
+            30
+        );
+    }
+
+    #[test]
+    fn offline_board_names_the_source_and_goes_stale_quickly() {
+        let config =
+            ding_departures::config::Settings::parse(br#"{"schema":"ding-departures.stations","version":1,"stations":[{"id":"de:08421:1350"}]}"#)
+                .unwrap();
+        let station = &config.stations[0];
+        let now = Utc::now();
+        let board = offline(station, Some(4), None, now, Pull::default());
+        assert_eq!(board.source, Source::Unavailable);
+        assert_eq!(board.name, "de:08421:1350");
+        assert_eq!(board.walk_minutes, Some(4));
+        assert_eq!(board.stale_at, now + TimeDelta::minutes(2));
+        assert!(board.departures.is_empty() && board.timetable_through.is_none());
+    }
+}

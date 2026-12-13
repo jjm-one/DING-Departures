@@ -1,0 +1,98 @@
+[package]
+name = "ding-departures"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "LGPL-3.0-only"
+description = "DING departure board for a browser and Waveshare e-paper on Raspberry Pi"
+repository = "https://github.com/jjm-one/Ding-Departures"
+autobins = false
+
+[workspace]
+members = [".", "app"]
+# The app builds for WebAssembly only; see scripts/build-app.sh.
+default-members = ["."]
+
+[features]
+default = ["collector", "web", "spi", "public-web"]
+collector = ["feed", "dep:reqwest", "dep:rustls", "dep:csv", "dep:zip", "dep:httpdate"]
+# Parsing DING's answers, also in the browser app.
+feed = ["dep:html-escape"]
+web = ["render", "dep:axum", "dep:png", "dep:rustix", "dep:tokio", "tokio/sync"]
+spi = ["render", "dep:gpiocdev", "dep:spidev", "dep:signal-hook"]
+render = ["dep:tiny-skia", "dep:skrifa", "dep:harfrust"]
+public-web = ["feed", "dep:axum", "dep:tokio", "dep:reqwest", "dep:rustls", "dep:flate2", "dep:httpdate", "tokio/sync", "tokio/time"]
+
+[[bin]]
+name = "collector"
+path = "src/bin/collector.rs"
+required-features = ["collector"]
+
+[[bin]]
+name = "web"
+path = "src/bin/web/main.rs"
+required-features = ["web"]
+
+[[bin]]
+name = "public-web"
+path = "src/bin/public_web.rs"
+required-features = ["public-web"]
+
+[[bin]]
+name = "spi"
+path = "src/bin/spi.rs"
+required-features = ["spi"]
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+chrono-tz = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "net"], optional = true }
+unicode-normalization = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"], optional = true }
+csv = { version = "1", optional = true }
+gpiocdev = { version = "0.8", optional = true }
+html-escape = { version = "0.3", optional = true }
+httpdate = { version = "1", optional = true }
+png = { version = "0.18", optional = true }
+rustix = { version = "1", default-features = false, features = ["fs", "std"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "blocking", "query"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"], optional = true }
+spidev = { version = "0.7", optional = true }
+tiny-skia = { version = "0.12", default-features = false, features = ["std"], optional = true }
+skrifa = { version = "0.50", optional = true }
+harfrust = { version = "0.16", optional = true }
+signal-hook = { version = "0.4", default-features = false, optional = true }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"], optional = true }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# The web app: wasm-bindgen needs the sections that strip removes; wasm-opt
+# strips the result instead.
+[profile.wasm]
+inherits = "release"
+strip = "none"
+
+[[test]]
+name = "health_checks"
+path = "tests/health_checks.rs"
+required-features = ["collector", "spi"]
+
+[[test]]
+name = "web_integration"
+path = "tests/web_integration.rs"
+required-features = ["web"]
+
+[[test]]
+name = "public_web"
+path = "tests/public_web.rs"
+required-features = ["public-web"]
