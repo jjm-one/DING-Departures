@@ -609,35 +609,6 @@ a {
   color: var(--quiet);
   font-size: 0.875rem;
 }
-.row-actions {
-  display: flex;
-  gap: 6px;
-}
-.too-late {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  margin-top: 6px;
-  color: var(--quiet);
-  font-size: 0.8125rem;
-  cursor: pointer;
-}
-.too-late input {
-  width: 17px;
-  height: 17px;
-  margin: 0;
-  accent-color: var(--ink);
-  cursor: pointer;
-}
-.too-late input:disabled,
-.too-late input:disabled + span {
-  cursor: default;
-  opacity: 0.5;
-}
-.row-actions .icon-button {
-  width: 40px;
-  height: 40px;
-}
 .chosen {
   color: var(--quiet);
   font-size: 0.875rem;
@@ -761,6 +732,100 @@ a {
 .field input[type="checkbox"]:checked::after {
   transform: translateX(18px);
 }
+.field input[type="checkbox"]:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+.field > :last-child {
+  flex: none;
+}
+
+/* A saved stop: name and summary on top; walk, switches, services and
+   order inside. One column, full-width rows, thumb-sized controls. */
+.stop-settings {
+  border-top: 1px solid var(--line);
+}
+.stop-settings > summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 60px;
+  padding: 8px 0;
+  list-style: none;
+  cursor: pointer;
+}
+.stop-settings > summary::-webkit-details-marker {
+  display: none;
+}
+.stop-settings > summary .stop-title {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.stop-settings > summary strong {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.stop-settings > summary strong > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stop-settings > summary strong .icon {
+  width: 18px;
+  height: 18px;
+  color: var(--quiet);
+}
+.stop-settings > summary .stop-title > span {
+  overflow: hidden;
+  color: var(--quiet);
+  font-size: 0.875rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stop-settings > summary > .icon {
+  color: var(--quiet);
+  transition: transform 0.25s var(--ease);
+}
+.stop-settings[open] > summary > .icon {
+  transform: rotate(180deg);
+}
+.stop-body {
+  padding: 0 0 14px 12px;
+  margin-left: 2px;
+  border-left: 2px solid var(--line);
+  animation: fade 0.3s var(--ease) both;
+}
+.stop-body .service-picker {
+  border-top: 1px solid var(--line);
+}
+.stop-body .service-picker > summary {
+  display: flex;
+  align-items: center;
+  width: auto;
+  min-height: 52px;
+  font-size: 1rem;
+  font-weight: 400;
+}
+.stop-body .service-picker[open] > summary {
+  margin-bottom: 4px;
+}
+.stop-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.button.danger {
+  margin-left: auto;
+  color: var(--accent);
+}
+.button.danger:hover:not(:disabled) {
+  border-color: var(--accent);
+}
 
 table {
   width: 100%;
@@ -832,7 +897,6 @@ td.bad {
   .stop-row {
     grid-template-columns: minmax(0, 1fr) auto;
   }
-  .stop-row .row-actions,
   .stop-row .button,
   .stop-row .chosen {
     grid-column: 1 / -1;

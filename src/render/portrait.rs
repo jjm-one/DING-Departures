@@ -239,7 +239,6 @@ fn departure(
     );
     // Platform, planned time and status on the second line.
     let mut x = DESTINATION_X;
-    let platform_start = x;
     if !row.platform.is_empty() && row.platform != "–" {
         let width = (text_width(&row.platform, CAPTION, true).ceil() + 12.0).clamp(24.0, 44.0);
         frame.badge_outline(x, second - 12.0, width, 24.0, BLACK);
@@ -256,6 +255,7 @@ fn departure(
         x += width + 8.0;
     }
     let planned = clock(row.planned_at);
+    let planned_start = x;
     frame.text(&planned, x, second, bold(SMALL));
     x += text_width(&planned, SMALL, true);
     let planned_end = x;
@@ -299,15 +299,17 @@ fn departure(
         },
     );
     if row.cancelled {
-        // A red line through line, destination, platform and time.
-        let end = (DESTINATION_X + text_width(&row.destination, LABEL, true)).min(right) + 4.0;
+        // Two lines of text: strike just the destination and the time, each
+        // as long as its text. The line badge and the platform stay whole,
+        // so the row still reads as the service that is cancelled.
+        let end = (DESTINATION_X + text_width(&row.destination, LABEL, true)).min(right);
         frame.stroke_path(
-            segment(LEFT - 4.0, first, end, first),
+            segment(DESTINATION_X - 3.0, first, end + 3.0, first),
             CANCEL_STROKE - 1.0,
             ACCENT,
         );
         frame.stroke_path(
-            segment(platform_start - 4.0, second, planned_end + 4.0, second),
+            segment(planned_start - 3.0, second, planned_end + 3.0, second),
             CANCEL_STROKE - 1.0,
             ACCENT,
         );

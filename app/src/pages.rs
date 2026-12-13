@@ -668,24 +668,37 @@ fn walk_input(language: Language, id: &str, value: Option<u16>, attribute: &str)
         .into()
 }
 
-fn walk_lead_input(language: Language, stop: &SavedStop) -> Element {
+/// The walking figure's lead, for all stops: a number field in the display
+/// settings.
+fn walk_lead_field(language: Language, minutes: u16) -> Element {
     E::new("label")
-        .class("lines-field")
-        .text(t(
-            language,
-            "Gehfigur ab Minuten vor dem Losgehen",
-            "Start walking this many minutes before leaving",
-        ))
+        .class("field")
         .child(
-            E::new("input")
-                .attr("type", "number")
-                .attr("min", "0")
-                .attr(
-                    "max",
-                    &ding_departures::config::MAX_WALK_LEAD_MINUTES.to_string(),
+            E::new("span")
+                .class("field-text")
+                .child(E::new("span").text(t(language, "Gehfigur", "Walking figure")))
+                .child(E::new("small").text(t(
+                    language,
+                    "So viele Minuten vor dem Losgehen steht die Figur auf und geht los. Gilt für alle Haltestellen.",
+                    "This many minutes before leaving, the seated figure gets up and walks. Applies to all stops.",
+                ))),
+        )
+        .child(
+            E::new("span")
+                .class("walk-input")
+                .child(
+                    E::new("input")
+                        .attr("type", "number")
+                        .attr("inputmode", "numeric")
+                        .attr("min", "0")
+                        .attr(
+                            "max",
+                            &ding_departures::config::MAX_WALK_LEAD_MINUTES.to_string(),
+                        )
+                        .attr("id", "walk-lead")
+                        .attr("value", &minutes.to_string()),
                 )
-                .attr("value", &stop.walk_lead_minutes.to_string())
-                .attr("data-walk-lead", &stop.id),
+                .child(E::new("span").text("min")),
         )
         .into()
 }
@@ -707,56 +720,108 @@ fn icon_button(action: &str, id: &str, path: &str, label: &str, disabled: bool) 
     .into()
 }
 
-/// Whether "too late" departures leave the board early; only with a walk.
-fn too_late_toggle(language: Language, stop: &SavedStop) -> Element {
+/// A settings row with a label, an optional explanation and a control.
+fn field(label: &str, note: Option<&str>, control: impl Into<Element>) -> E {
+    field_in("label", label, note, control)
+}
+
+/// A settings row in `tag`: `div` where the control brings its own label.
+fn field_in(tag: &str, label: &str, note: Option<&str>, control: impl Into<Element>) -> E {
+    E::new(tag)
+        .class("field")
+        .child(
+            E::new("span")
+                .class("field-text")
+                .child(E::new("span").text(label))
+                .maybe(note.map(|note| E::new("small").text(note).into())),
+        )
+        .child(control)
+}
+
+fn switch(attribute: &str, id: &str, checked: bool, disabled: bool) -> E {
     let input = E::new("input")
         .attr("type", "checkbox")
-        .attr("data-too-late", &stop.id)
-        .attr("id", &format!("too-late-{}", stop.id));
-    let input = if stop.too_late == TooLate::Remove {
+        .attr("role", "switch")
+        .attr(attribute, id);
+    let input = if checked {
         input.attr("checked", "")
     } else {
         input
     };
-    let input = if stop.effective_walk_minutes().is_none() {
+    if disabled {
         input.attr("disabled", "")
     } else {
         input
-    };
-    E::new("label")
-        .class("too-late")
-        .attr(
-            "title",
-            t(
-                language,
-                "Abfahrten, die du nicht mehr erreichst, verschwinden schon vor der Abfahrt.",
-                "Departures you can no longer catch disappear before they leave.",
-            ),
-        )
-        .child(input)
-        .child(E::new("span").text(t(
-            language,
-            "„zu knapp“ ausblenden",
-            "Hide \u{201c}too late\u{201d}",
-        )))
-        .into()
+    }
 }
 
-/// Builds a checkbox that controls guidance while keeping the walking time saved.
+/// Whether "too late" departures leave the board early; only with a walk.
+fn too_late_toggle(language: Language, stop: &SavedStop) -> Element {
+    field(
+        t(
+            language,
+            "„Zu knapp“ ausblenden",
+            "Hide \u{201c}too late\u{201d}",
+        ),
+        Some(t(
+            language,
+            "Abfahrten, die du nicht mehr erreichst, verschwinden schon vor der Abfahrt.",
+            "Departures you can no longer catch disappear before they leave.",
+        )),
+        switch(
+            "data-too-late",
+            &stop.id,
+            stop.too_late == TooLate::Remove,
+            stop.effective_walk_minutes().is_none(),
+        )
+        .attr("id", &format!("too-late-{}", stop.id)),
+    )
+    .into()
+}
+
+/// Shows or hides the "leave in" column while keeping the walking time saved.
 fn leave_in_toggle(language: Language, stop: &SavedStop) -> Element {
-    let input = E::new("input")
-        .attr("type", "checkbox")
-        .attr("data-leave-in", &stop.id);
-    let input = if stop.show_leave_in.unwrap_or(true) {
-        input.attr("checked", "")
-    } else {
-        input
+    field(
+        t(
+            language,
+            "„Los in“ anzeigen",
+            "Show \u{201c}leave in\u{201d}",
+        ),
+        Some(t(
+            language,
+            "Zeigt, wann du losgehen musst, statt wann die Bahn fährt.",
+            "Shows when to leave instead of when the service departs.",
+        )),
+        switch(
+            "data-leave-in",
+            &stop.id,
+            stop.show_leave_in.unwrap_or(true),
+            false,
+        ),
+    )
+    .into()
+}
+
+/// One line under a stop's name: its walk and its service filter.
+/// The line under a saved stop's name: its town, walk and services.
+pub fn stop_line(language: Language, stop: &SavedStop) -> String {
+    match &stop.place {
+        Some(place) if !place.is_empty() => format!("{place} · {}", stop_summary(language, stop)),
+        _ => stop_summary(language, stop),
+    }
+}
+
+fn stop_summary(language: Language, stop: &SavedStop) -> String {
+    let walk = match stop.effective_walk_minutes() {
+        Some(minutes) => format!("{minutes} min {}", t(language, "zu Fuß", "on foot")),
+        None => t(language, "ohne „Los in“", "no \u{201c}leave in\u{201d}").to_owned(),
     };
-    E::new("label")
-        .class("too-late")
-        .child(input)
-        .text(t(language, "„Los in“ anzeigen", "Show Leave in"))
-        .into()
+    let lines = match stop.lines.len() {
+        0 => t(language, "alle Linien", "all services").to_owned(),
+        1 => format!("1 {}", t(language, "Linie", "service")),
+        count => format!("{count} {}", t(language, "Linien", "services")),
+    };
+    format!("{walk} · {lines}")
 }
 
 fn picker_button(id: &str, action: &str, label: &str) -> E {
@@ -920,6 +985,7 @@ pub fn service_options(app: &App, stop: &SavedStop) -> Vec<Element> {
 fn service_picker(app: &App, stop: &SavedStop) -> Element {
     E::new("details")
         .class("service-picker")
+        .maybe_attr(app.open.contains(&format!("services:{}", stop.id)), "open")
         .child(
             E::new("summary")
                 .attr("data-action", "services-open")
@@ -938,7 +1004,8 @@ fn service_picker(app: &App, stop: &SavedStop) -> Element {
         .into()
 }
 
-/// The chosen stops, with walking time and order.
+/// The chosen stops: one collapsible card each, its name and a summary on
+/// top, its settings inside.
 pub fn saved_stops(app: &App) -> Vec<Element> {
     let language = app.settings.language;
     let stops = &app.settings.stops;
@@ -948,8 +1015,8 @@ pub fn saved_stops(app: &App) -> Vec<Element> {
                 .class("hint")
                 .text(t(
                     language,
-                    "Noch keine Haltestelle gewählt. Suche unten nach ihrem Namen.",
-                    "No stop chosen yet. Search for its name below.",
+                    "Noch keine Haltestelle gewählt. Füge unten eine hinzu.",
+                    "No stop chosen yet. Add one below.",
                 ))
                 .into(),
         ];
@@ -958,53 +1025,76 @@ pub fn saved_stops(app: &App) -> Vec<Element> {
         .iter()
         .enumerate()
         .map(|(index, stop)| {
-            E::new("div")
-                .class("stop-row")
+            let summary = E::new("summary")
+                .attr("data-action", "stop-toggle")
+                .attr("data-id", &stop.id)
                 .child(
-                    E::new("div")
+                    E::new("span")
                         .class("stop-title")
-                        .child(E::new("strong").text(&stop.name))
-                        .maybe(
-                            stop.place
-                                .as_ref()
-                                .map(|place| E::new("span").text(place).into()),
+                        .child(
+                            E::new("strong")
+                                .children(
+                                    stop.vehicles
+                                        .iter()
+                                        .filter_map(|vehicle| vehicle_icon(Some(*vehicle))),
+                                )
+                                .child(E::new("span").text(&stop.name)),
                         )
-                        .child(leave_in_toggle(language, stop))
-                        .child(walk_lead_input(language, stop))
-                        .child(too_late_toggle(language, stop)),
+                        .child(
+                            E::new("span")
+                                .attr("id", &format!("stop-summary-{}", stop.id))
+                                .text(&stop_line(language, stop)),
+                        ),
                 )
-                .child(walk_input(
+                .child(icon(icons::DOWN));
+            let walk = field_in(
+                "div",
+                t(language, "Fußweg", "Walk"),
+                Some(t(
                     language,
+                    "Mit Puffer zum Einsteigen. Leer lassen: keine Spalte „Los in“.",
+                    "With time to board. Leave empty for no \u{201c}leave in\u{201d} column.",
+                )),
+                walk_input(language, &stop.id, stop.walk_minutes, "data-walk"),
+            );
+            let actions = E::new("div")
+                .class("stop-actions")
+                .child(icon_button(
+                    "up",
                     &stop.id,
-                    stop.walk_minutes,
-                    "data-walk",
+                    icons::UP,
+                    t(language, "Nach oben", "Move up"),
+                    index == 0,
+                ))
+                .child(icon_button(
+                    "down",
+                    &stop.id,
+                    icons::DOWN,
+                    t(language, "Nach unten", "Move down"),
+                    index + 1 == stops.len(),
                 ))
                 .child(
+                    E::new("button")
+                        .class("button danger")
+                        .attr("type", "button")
+                        .attr("data-action", "remove")
+                        .attr("data-id", &stop.id)
+                        .child(icon(icons::DELETE))
+                        .child(E::new("span").text(t(language, "Entfernen", "Remove"))),
+                );
+            E::new("details")
+                .class("stop-settings")
+                .maybe_attr(app.open.contains(&format!("stop:{}", stop.id)), "open")
+                .child(summary)
+                .child(
                     E::new("div")
-                        .class("row-actions")
-                        .child(icon_button(
-                            "up",
-                            &stop.id,
-                            icons::UP,
-                            t(language, "Nach oben", "Move up"),
-                            index == 0,
-                        ))
-                        .child(icon_button(
-                            "down",
-                            &stop.id,
-                            icons::DOWN,
-                            t(language, "Nach unten", "Move down"),
-                            index + 1 == stops.len(),
-                        ))
-                        .child(icon_button(
-                            "remove",
-                            &stop.id,
-                            icons::DELETE,
-                            t(language, "Entfernen", "Remove"),
-                            false,
-                        )),
+                        .class("stop-body")
+                        .child(walk)
+                        .child(leave_in_toggle(language, stop))
+                        .child(too_late_toggle(language, stop))
+                        .child(service_picker(app, stop))
+                        .child(actions),
                 )
-                .child(service_picker(app, stop))
                 .into()
         })
         .collect()
@@ -1129,8 +1219,8 @@ pub fn settings(app: &App) -> Element {
                 .child(E::new("h2").text(t(language, "Deine Haltestellen", "Your stops")))
                 .child(E::new("p").class("hint").text(t(
                     language,
-                    "Der Fußweg zur Haltestelle, mit etwas Puffer zum Einsteigen, ergibt die Spalte „Los in“. Ohne Angabe fehlt sie.",
-                    "The walk to the stop, with a little time to board, gives the \u{201c}leave in\u{201d} column. Leave it empty to hide it.",
+                    "Tippe auf eine Haltestelle für Fußweg, Linien und Reihenfolge.",
+                    "Tap a stop for its walk, services and order.",
                 )))
                 .child(E::new("div").class("stop-list").attr("id", "saved").children(saved_stops(app))),
         )
@@ -1196,6 +1286,7 @@ pub fn settings(app: &App) -> Element {
                         )
                         .child(animations),
                 )
+                .child(walk_lead_field(language, app.settings.walk_lead()))
                 .maybe(app.reduced_motion.then(|| {
                     E::new("p")
                         .class("hint")

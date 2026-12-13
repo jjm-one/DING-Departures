@@ -64,6 +64,11 @@ impl E {
             None => self,
         }
     }
+
+    /// Sets the boolean attribute `name` when `set`.
+    pub fn maybe_attr(self, set: bool, name: &str) -> Self {
+        if set { self.attr(name, "") } else { self }
+    }
 }
 
 impl From<E> for Element {

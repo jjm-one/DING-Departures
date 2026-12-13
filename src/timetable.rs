@@ -591,6 +591,7 @@ mod tests {
             lines: BTreeMap::new(),
             leave_in: None,
             default: false,
+            walk_lead: crate::config::DEFAULT_WALK_LEAD_MINUTES,
         };
         let now = "2026-12-11T23:10:00Z".parse().unwrap();
         let (lines, departures) = schedule.upcoming(&station, now);

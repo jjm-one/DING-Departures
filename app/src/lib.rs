@@ -121,6 +121,9 @@ struct App {
     notices: Notices,
     /// Where a swipe on the board began.
     swipe: Option<(f64, f64)>,
+    /// Open disclosures in the settings (`stop:<id>`, `services:<id>`), kept
+    /// when the list is drawn again.
+    open: std::collections::BTreeSet<String>,
 }
 
 /// The animation frame callback, made once.
@@ -168,7 +171,7 @@ impl App {
                 .and_then(|state| state.board.as_mut())
             {
                 board.walk_minutes = stop.effective_walk_minutes();
-                board.walk_lead_minutes = stop.walk_lead_minutes;
+                board.walk_lead_minutes = self.settings.walk_lead();
                 board.too_late = stop.too_late;
                 board.name = stop.title();
             }
@@ -229,6 +232,7 @@ pub fn start() {
         timings: board::Timings::default(),
         notices: Notices::default(),
         swipe: None,
+        open: Default::default(),
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     listen();
@@ -510,6 +514,7 @@ fn fetch_departures(id: String) {
         let elapsed = (now_ms() - started) as u64;
         let now = Utc::now();
         with(|app| {
+            let walk_lead = app.settings.walk_lead();
             let Some(stop) = app.settings.stop(&id) else {
                 return;
             };
@@ -522,7 +527,7 @@ fn fetch_departures(id: String) {
             match result {
                 Ok(answer) => {
                     let fetched_at = answer.fetched_at.unwrap_or(now);
-                    match data::board(stop, &answer.json, fetched_at, now) {
+                    match data::board(stop, walk_lead, &answer.json, fetched_at, now) {
                         Ok(board) => {
                             state.services = Some(feed::service_catalog(&answer.json));
                             state.last_payload =
@@ -663,6 +668,21 @@ fn render_saved() {
     render_results();
 }
 
+/// Notes whether the disclosure of a clicked `summary` is about to open or
+/// close, so the next drawing of the list keeps it so.
+fn remember_open(summary: &Element, key: String) {
+    let opening = summary
+        .parent_element()
+        .is_some_and(|details| !details.has_attribute("open"));
+    with(|app| {
+        if opening {
+            app.open.insert(key);
+        } else {
+            app.open.remove(&key);
+        }
+    });
+}
+
 /// Updates one service picker without recreating the surrounding stop settings.
 fn render_service_options(id: &str) {
     with(|app| {
@@ -681,6 +701,7 @@ fn edit_services(
 ) {
     with(|app| {
         app.settings.edit_lines(id, edit);
+        let walk_lead = app.settings.walk_lead();
         app.save();
         if let Some(stop) = app.settings.stop(id)
             && let Some(state) = app.stops.get_mut(id)
@@ -690,7 +711,7 @@ fn edit_services(
                 .as_ref()
                 .zip(state.pull.succeeded_at)
                 .and_then(|(payload, fetched_at)| {
-                    data::board(stop, payload, fetched_at, Utc::now()).ok()
+                    data::board(stop, walk_lead, payload, fetched_at, Utc::now()).ok()
                 })
                 .map(|mut board| {
                     board.pull = state.pull.clone();
@@ -702,6 +723,19 @@ fn edit_services(
         }
     });
     render_service_options(id);
+    update_stop_summary(id);
+}
+
+/// Redraws the line under a saved stop's name after its walk or services
+/// changed, without touching the controls being used.
+fn update_stop_summary(id: &str) {
+    with(|app| {
+        if let Some(line) = by_id(&format!("stop-summary-{id}"))
+            && let Some(stop) = app.settings.stop(id)
+        {
+            line.set_text_content(Some(&pages::stop_line(app.settings.language, stop)));
+        }
+    });
 }
 
 /// Enables the early-removal control only while walking guidance is active.
@@ -779,12 +813,14 @@ fn listen() {
                 let walk = by_id(&format!("walk-new-{index}")).map(|input| input_value(&input));
                 with(|app| {
                     if let Some(found) = app.search.results.get(index).cloned() {
+                        // Open the new stop, ready for its walk and services.
+                        app.open.insert(format!("stop:{}", found.id));
                         app.settings.add(SavedStop {
                             id: found.id,
                             name: found.short,
                             place: found.place,
                             walk_minutes: walk.as_deref().and_then(walk_value),
-                            walk_lead_minutes: ding_departures::config::DEFAULT_WALK_LEAD_MINUTES,
+                            walk_lead_minutes: None,
                             vehicles: found.vehicles,
                             too_late: Default::default(),
                             lines: Default::default(),
@@ -795,7 +831,9 @@ fn listen() {
                 });
                 render_saved();
             }
+            "stop-toggle" => remember_open(&element, format!("stop:{id}")),
             "services-open" => {
+                remember_open(&element, format!("services:{id}"));
                 if with(|app| {
                     app.stops.get(&id).is_none_or(|state| {
                         state.services.is_none() && state.pull.attempted_at.is_none()
@@ -866,6 +904,7 @@ fn listen() {
                 app.sync_boards();
             });
             update_too_late_control(&id);
+            update_stop_summary(&id);
             return;
         }
         if let (Some(id), Some(line), Some(input)) = (
@@ -899,16 +938,14 @@ fn listen() {
             }
             return;
         }
-        if let Some(id) = target.get_attribute("data-walk-lead") {
+        if target.id() == "walk-lead" {
             let Some(minutes) = walk_value(&value)
                 .filter(|minutes| *minutes <= ding_departures::config::MAX_WALK_LEAD_MINUTES)
             else {
                 return;
             };
             with(|app| {
-                if let Some(stop) = app.settings.stops.iter_mut().find(|stop| stop.id == id) {
-                    stop.walk_lead_minutes = minutes;
-                }
+                app.settings.set_walk_lead(minutes);
                 app.save();
                 app.sync_boards();
             });
@@ -921,6 +958,7 @@ fn listen() {
                 app.sync_boards();
             });
             update_too_late_control(&id);
+            update_stop_summary(&id);
             return;
         }
         match target.id().as_str() {

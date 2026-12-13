@@ -29,9 +29,10 @@ pub struct SavedStop {
     /// Walking time; the board shows "leave in" only with it.
     #[serde(default)]
     pub walk_minutes: Option<u16>,
-    /// Minutes before leaving when the walking figure starts.
-    #[serde(default = "ding_departures::config::default_walk_lead_minutes")]
-    pub walk_lead_minutes: u16,
+    /// Former per-stop walking-figure lead, read once to seed the global
+    /// setting and never saved again.
+    #[serde(default, skip_serializing)]
+    pub walk_lead_minutes: Option<u16>,
     /// Whether to show and apply walking time. Existing stops default to on.
     #[serde(default)]
     pub show_leave_in: Option<bool>,
@@ -90,6 +91,8 @@ pub struct Settings {
     pub language: Language,
     /// Animate the board and the pages.
     pub animations: bool,
+    /// Minutes before leaving when the walking figure starts, for all stops.
+    pub walk_lead_minutes: Option<u16>,
     /// Stops in the order shown.
     pub stops: Vec<SavedStop>,
 }
@@ -100,6 +103,7 @@ impl Default for Settings {
             version: 1,
             language: Language::De,
             animations: true,
+            walk_lead_minutes: None,
             stops: Vec::new(),
         }
     }
@@ -138,13 +142,32 @@ impl Settings {
             keep
         });
         settings.stops.truncate(MAX_STOPS);
+        // Settings from before the global walking-figure lead take the first
+        // stop's own value.
+        let legacy = settings
+            .stops
+            .iter()
+            .find_map(|stop| stop.walk_lead_minutes);
+        settings.walk_lead_minutes = settings
+            .walk_lead_minutes
+            .or(legacy)
+            .map(|minutes| minutes.min(ding_departures::config::MAX_WALK_LEAD_MINUTES));
         for stop in &mut settings.stops {
             stop.walk_minutes = stop.walk_minutes.filter(|minutes| *minutes <= MAX_WALK);
-            stop.walk_lead_minutes = stop
-                .walk_lead_minutes
-                .min(ding_departures::config::MAX_WALK_LEAD_MINUTES);
+            stop.walk_lead_minutes = None;
         }
         settings
+    }
+
+    /// Minutes before leaving when the walking figure starts, for all stops.
+    pub fn walk_lead(&self) -> u16 {
+        self.walk_lead_minutes
+            .unwrap_or(ding_departures::config::DEFAULT_WALK_LEAD_MINUTES)
+    }
+
+    /// Sets the walking-figure lead for all stops.
+    pub fn set_walk_lead(&mut self, minutes: u16) {
+        self.walk_lead_minutes = Some(minutes.min(ding_departures::config::MAX_WALK_LEAD_MINUTES));
     }
 
     /// The settings as saved.
@@ -221,7 +244,7 @@ mod tests {
             name: "Multscherschule".into(),
             place: Some("Ulm".into()),
             walk_minutes: Some(5),
-            walk_lead_minutes: ding_departures::config::DEFAULT_WALK_LEAD_MINUTES,
+            walk_lead_minutes: None,
             vehicles: vec![Vehicle::Tram],
             too_late: TooLate::Remove,
             lines: BTreeMap::new(),
@@ -246,6 +269,29 @@ mod tests {
         assert_eq!(reloaded.stops[0].walk_minutes, Some(5));
         assert_eq!(reloaded.stops[0].effective_walk_minutes(), None);
         assert_eq!(reloaded.stops[0].lines["2"], ["Kuhberg"]);
+    }
+
+    #[test]
+    fn the_walking_figure_lead_is_global_and_migrates_from_the_first_stop() {
+        let raw = r#"{"stops":[
+            {"id":"de:1:1","name":"A","walk_lead_minutes":4},
+            {"id":"de:1:2","name":"B","walk_lead_minutes":12}
+        ]}"#;
+        let mut settings = Settings::parse(raw, Language::De);
+        assert_eq!(settings.walk_lead(), 4);
+        // Saved once, globally; the per-stop values are gone.
+        let json = settings.to_json();
+        assert!(json.contains(r#""walk_lead_minutes":4"#));
+        assert_eq!(json.matches("walk_lead_minutes").count(), 1);
+        settings.set_walk_lead(500);
+        assert_eq!(
+            settings.walk_lead(),
+            ding_departures::config::MAX_WALK_LEAD_MINUTES
+        );
+        assert_eq!(
+            Settings::default().walk_lead(),
+            ding_departures::config::DEFAULT_WALK_LEAD_MINUTES
+        );
     }
 
     #[test]

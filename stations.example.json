@@ -8,7 +8,8 @@
     "panel": {
       "switch_seconds": null,
       "sort": true
-    }
+    },
+    "walk_lead_minutes": 10
   },
   "stations": [
     {
@@ -18,7 +19,6 @@
       "default": true,
       "leave_in": {
         "minutes": 5,
-        "walk_lead_minutes": 5,
         "enabled": true,
         "too_late": "remove"
       }
@@ -35,7 +35,6 @@
       "default": false,
       "leave_in": {
         "minutes": 8,
-        "walk_lead_minutes": 10,
         "enabled": false,
         "too_late": "keep"
       }

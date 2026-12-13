@@ -97,6 +97,10 @@ pub struct Display {
     pub rotation_seconds: u32,
     /// The e-paper panel (`display.panel`).
     pub panel: PanelSettings,
+    /// Minutes before the time to leave when the walking figure begins, for
+    /// all stops. Unset: the first stop's former `leave_in.walk_lead_minutes`,
+    /// else 10.
+    pub walk_lead_minutes: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -128,6 +132,7 @@ impl Default for Display {
             palette: Palette::Tricolor,
             rotation_seconds: 20,
             panel: PanelSettings::default(),
+            walk_lead_minutes: None,
         }
     }
 }
@@ -148,6 +153,10 @@ pub struct Station {
     #[serde(default)]
     /// The stop the panel shows when it does not switch between stops.
     pub default: bool,
+    /// The board-wide walking-figure lead (`display.walk_lead_minutes`),
+    /// filled in when the file is read.
+    #[serde(skip)]
+    pub walk_lead: u16,
 }
 
 /// Default minutes before the time to leave when the walking figure begins.
@@ -161,9 +170,10 @@ pub const MAX_WALK_LEAD_MINUTES: u16 = 120;
 pub struct LeaveIn {
     /// Minutes to walk, including any boarding buffer.
     pub minutes: u16,
-    /// Minutes before the time to leave when the walking figure begins.
-    #[serde(default = "default_walk_lead_minutes")]
-    pub walk_lead_minutes: u16,
+    /// Deprecated: the walking-figure lead is board-wide now
+    /// (`display.walk_lead_minutes`). Still read from older files.
+    #[serde(default)]
+    pub walk_lead_minutes: Option<u16>,
     /// Whether to show and apply the configured walking time.
     #[serde(default = "leave_in_enabled")]
     pub enabled: bool,
@@ -201,11 +211,10 @@ impl Station {
             .map(|leave_in| leave_in.minutes)
     }
 
-    /// Walking-figure lead time carried into the board dataset.
+    /// Walking-figure lead time carried into the board dataset: the
+    /// board-wide setting.
     pub fn walk_lead_minutes(&self) -> u16 {
-        self.leave_in.map_or(DEFAULT_WALK_LEAD_MINUTES, |leave_in| {
-            leave_in.walk_lead_minutes
-        })
+        self.walk_lead
     }
 
     /// Early-removal policy for this stop's departures.
@@ -313,7 +322,10 @@ impl Settings {
                 station.id
             );
             ensure!(
-                station.walk_lead_minutes() <= MAX_WALK_LEAD_MINUTES,
+                station
+                    .leave_in
+                    .and_then(|leave_in| leave_in.walk_lead_minutes)
+                    .is_none_or(|minutes| minutes <= MAX_WALK_LEAD_MINUTES),
                 "{}: leave_in.walk_lead_minutes must be at most {MAX_WALK_LEAD_MINUTES}",
                 station.id
             );
@@ -349,6 +361,23 @@ impl Settings {
             }
             station.lines = filters;
         }
+        let legacy = settings.stations.iter().find_map(|station| {
+            station
+                .leave_in
+                .and_then(|leave_in| leave_in.walk_lead_minutes)
+        });
+        let walk_lead = settings
+            .display
+            .walk_lead_minutes
+            .or(legacy)
+            .unwrap_or(DEFAULT_WALK_LEAD_MINUTES);
+        ensure!(
+            walk_lead <= MAX_WALK_LEAD_MINUTES,
+            "display.walk_lead_minutes must be at most {MAX_WALK_LEAD_MINUTES}"
+        );
+        for station in &mut settings.stations {
+            station.walk_lead = walk_lead;
+        }
         Ok(settings)
     }
 }
@@ -375,6 +404,38 @@ mod tests {
         assert_eq!(config.stations[0].effective_walk_minutes(), None);
         assert_eq!(config.stations[1].effective_walk_minutes(), Some(0));
         assert_eq!(config.stations[2].effective_walk_minutes(), None);
+    }
+
+    #[test]
+    fn the_walking_figure_lead_is_board_wide() {
+        let parse = |display: &str, leave_in: &str| {
+            let raw = format!(
+                r#"{{"schema":"ding-departures.stations","version":1,"display":{{{display}}},"stations":[
+                {{"id":"de:1:1","leave_in":{{"minutes":5{leave_in}}}}},
+                {{"id":"de:1:2","leave_in":{{"minutes":5,"walk_lead_minutes":20}}}},
+                {{"id":"de:1:3"}}]}}"#
+            );
+            Settings::parse(raw.as_bytes())
+        };
+        let leads = |config: Settings| {
+            config
+                .stations
+                .iter()
+                .map(Station::walk_lead_minutes)
+                .collect::<Vec<_>>()
+        };
+        // The display setting applies to every stop.
+        assert_eq!(
+            leads(parse(r#""walk_lead_minutes":3"#, "").unwrap()),
+            [3, 3, 3]
+        );
+        // Older files: the first stop's own value, for all.
+        assert_eq!(
+            leads(parse("", r#","walk_lead_minutes":7"#).unwrap()),
+            [7, 7, 7]
+        );
+        assert_eq!(leads(parse("", "").unwrap()), [20, 20, 20]);
+        assert!(parse(r#""walk_lead_minutes":121"#, "").is_err());
     }
 
     #[test]

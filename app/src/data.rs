@@ -41,6 +41,7 @@ pub struct StopState {
 /// fetched by the relay at `fetched_at`.
 pub fn board(
     stop: &SavedStop,
+    walk_lead_minutes: u16,
     payload: &Value,
     fetched_at: Time,
     now: Time,
@@ -65,18 +66,19 @@ pub fn board(
             .walk_minutes
             .map(|minutes| ding_departures::config::LeaveIn {
                 minutes,
-                walk_lead_minutes: stop.walk_lead_minutes,
+                walk_lead_minutes: Some(walk_lead_minutes),
                 enabled: stop.show_leave_in.unwrap_or(true),
                 too_late: stop.too_late,
             }),
         default: false,
+        walk_lead: walk_lead_minutes,
     };
     let live = feed::parse(payload, &station, now)?;
     Ok(Board {
         id: stop.id.clone(),
         name: stop.title(),
         walk_minutes: stop.effective_walk_minutes(),
-        walk_lead_minutes: stop.walk_lead_minutes,
+        walk_lead_minutes,
         too_late: stop.too_late,
         source: Source::Ding,
         stale_at: fetched_at + STALE_AFTER,
@@ -213,13 +215,15 @@ impl StopState {
 mod tests {
     use super::*;
 
+    const LEAD: u16 = ding_departures::config::DEFAULT_WALK_LEAD_MINUTES;
+
     fn stop() -> SavedStop {
         SavedStop {
             id: "de:08421:1350".into(),
             name: "Ehinger Tor".into(),
             place: Some("Ulm".into()),
             walk_minutes: Some(5),
-            walk_lead_minutes: ding_departures::config::DEFAULT_WALK_LEAD_MINUTES,
+            walk_lead_minutes: None,
             vehicles: Vec::new(),
             too_late: Default::default(),
             lines: Default::default(),
@@ -247,7 +251,7 @@ mod tests {
     fn answers_become_boards_with_the_chosen_walk() {
         // 13:00 local is 12:00 UTC in December.
         let now: Time = "2026-12-13T12:00:00Z".parse().unwrap();
-        let board = board(&stop(), &payload(&[4, 30]), now, now).unwrap();
+        let board = board(&stop(), LEAD, &payload(&[4, 30]), now, now).unwrap();
         assert_eq!(board.name, "Ulm · Ehinger Tor");
         assert_eq!(board.walk_minutes, Some(5));
         assert_eq!(board.departures.len(), 2);
@@ -259,7 +263,7 @@ mod tests {
             id: "de:08421:1202".into(),
             ..stop()
         };
-        assert!(super::board(&other, &payload(&[4]), now, now).is_err());
+        assert!(super::board(&other, LEAD, &payload(&[4]), now, now).is_err());
     }
 
     #[test]
@@ -274,7 +278,7 @@ mod tests {
         answer["servingLines"]["lines"] = serde_json::json!({
             "mode": {"line": {"number": "RE5", "destination": "Stuttgart"}}
         });
-        let result = board(&stop, &answer, now, now).unwrap();
+        let result = board(&stop, LEAD, &answer, now, now).unwrap();
         assert_eq!(stop.walk_minutes, Some(5));
         assert_eq!(result.walk_minutes, None);
         assert_eq!(result.departures.len(), 1);
@@ -294,7 +298,7 @@ mod tests {
         assert!(!state.due(now + TimeDelta::minutes(5), true));
         // Leaving in 9 minutes: every minute on the board, every two on the
         // overview.
-        let soon = board(&stop(), &payload(&[14]), now, now).unwrap();
+        let soon = board(&stop(), LEAD, &payload(&[14]), now, now).unwrap();
         state.succeeded(soon.clone(), now, 120, 2048, false, None);
         assert_eq!(state.interval(now, true), TimeDelta::seconds(60));
         assert_eq!(state.interval(now, false), TimeDelta::seconds(120));
@@ -317,7 +321,7 @@ mod tests {
         let tier = |minute: u32| {
             let mut state = StopState::default();
             state.succeeded(
-                board(&stop(), &payload(&[minute]), now, now).unwrap(),
+                board(&stop(), LEAD, &payload(&[minute]), now, now).unwrap(),
                 now,
                 1,
                 1,
@@ -335,7 +339,7 @@ mod tests {
         );
         // Failures double the interval, up to 15 minutes, and the relay's
         // wish to wait is kept.
-        let later = board(&stop(), &payload(&[40]), now, now).unwrap();
+        let later = board(&stop(), LEAD, &payload(&[40]), now, now).unwrap();
         state.succeeded(later, now, 120, 2048, false, None);
         assert_eq!(state.interval(now, true), TimeDelta::seconds(120));
         state.started(now);
@@ -351,7 +355,7 @@ mod tests {
         // polls: stale only once the next answer is 3 minutes overdue.
         let mut quiet = StopState::default();
         quiet.succeeded(
-            board(&stop(), &payload(&[]), now, now).unwrap(),
+            board(&stop(), LEAD, &payload(&[]), now, now).unwrap(),
             now,
             1,
             1,
