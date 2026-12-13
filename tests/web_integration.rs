@@ -130,7 +130,7 @@ fn the_private_pages_serve_branding_and_local_credits() {
         assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
         let page = String::from_utf8(page).unwrap();
         for expected in [
-            "Ding Departures",
+            "DING Departures",
             "/icons/icon.svg",
             "https://github.com/jjm-one/Ding-Departures",
             &credit,

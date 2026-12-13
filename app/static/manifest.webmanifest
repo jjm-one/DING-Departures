@@ -1,6 +1,6 @@
 {
-    "name": "Ding Departures",
-    "short_name": "Ding Departures",
+    "name": "DING Departures",
+    "short_name": "DING Departures",
     "description": "Abfahrten der DING-Haltestellen, mit der Zeit zum Losgehen.",
     "lang": "de",
     "start_url": "/",

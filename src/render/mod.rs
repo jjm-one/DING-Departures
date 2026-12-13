@@ -632,7 +632,9 @@ pub fn render_layout(
         let page = options.page.unwrap_or(page);
         (&data.boards[index], index, data.boards.len(), page)
     });
-    let board = selected.map(|(board, _, _, _)| board);
+    // Stale data read "as scheduled", not with old delays.
+    let shown = selected.map(|(board, _, _, _)| board.as_shown(now));
+    let board = shown.as_deref();
     let density = options.scale.clamp(1, MAX_SCALE) as f32 * options.resolution.factor();
     let height = options
         .height
@@ -928,7 +930,7 @@ fn departure_row(
         }
     } else {
         // Without live data nothing says the departure is on time.
-        (text("laut Plan", "as planned").to_owned(), regular(SMALL))
+        (text("laut Plan", "as scheduled").to_owned(), regular(SMALL))
     };
     frame.text(
         &status,

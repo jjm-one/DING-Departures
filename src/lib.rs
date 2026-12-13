@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 DING Station Display contributors
 // SPDX-License-Identifier: LGPL-3.0-only
 
-//! Ding Departures: a departure board for stops of DING, the transit
+//! DING Departures: a departure board for stops of DING, the transit
 //! network around Ulm, in a browser and on Waveshare e-paper.
 //!
 //! Three services share this library: the collector fetches departures and

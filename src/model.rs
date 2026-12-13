@@ -141,6 +141,23 @@ pub struct Board {
     pub pull: Pull,
 }
 
+impl Board {
+    /// The board as shown at `now`. Once its data are stale, the last live
+    /// predictions no longer count: every departure reads "as scheduled" and
+    /// keeps its timetable time and place.
+    pub fn as_shown(&self, now: Time) -> std::borrow::Cow<'_, Board> {
+        if now < self.stale_at || self.departures.iter().all(|row| row.predicted_at.is_none()) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut board = self.clone();
+        for row in &mut board.departures {
+            row.predicted_at = None;
+        }
+        board.departures.sort_by(Departure::chronological);
+        std::borrow::Cow::Owned(board)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 /// State of the offline timetable download.
 pub struct TimetableStatus {
@@ -309,6 +326,51 @@ mod tests {
                 "same, later plan"
             ]
         );
+    }
+
+    #[test]
+    fn stale_boards_read_as_planned() {
+        let now: Time = "2026-12-13T12:00:00Z".parse().unwrap();
+        let at = |minutes| now + chrono::TimeDelta::minutes(minutes);
+        let row = |line: &str, planned, predicted: Option<i64>| Departure {
+            line: line.into(),
+            destination: "Kuhberg".into(),
+            platform: "1".into(),
+            vehicle: None,
+            planned_at: at(planned),
+            predicted_at: predicted.map(at),
+            cancelled: false,
+        };
+        let board = Board {
+            id: "de:08421:1350".into(),
+            name: "Ulm".into(),
+            walk_minutes: None,
+            walk_lead_minutes: crate::config::DEFAULT_WALK_LEAD_MINUTES,
+            too_late: Default::default(),
+            source: Source::Ding,
+            stale_at: at(1),
+            timetable_through: None,
+            lines: vec![],
+            departures: vec![row("late", 5, Some(12)), row("early", 10, Some(8))],
+            notices: vec![],
+            pull: Pull::default(),
+        };
+        // Current data keep their predictions.
+        assert!(matches!(board.as_shown(now), std::borrow::Cow::Borrowed(_)));
+        // Stale data drop them and return to timetable order.
+        let shown = board.as_shown(at(1));
+        assert!(
+            shown
+                .departures
+                .iter()
+                .all(|row| row.predicted_at.is_none())
+        );
+        let lines: Vec<_> = shown
+            .departures
+            .iter()
+            .map(|row| row.line.as_str())
+            .collect();
+        assert_eq!(lines, ["late", "early"]);
     }
 
     #[test]

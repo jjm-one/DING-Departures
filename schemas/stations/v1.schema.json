@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:ding-departures:stations:v1",
-  "title": "Ding Departures station configuration v1",
+  "title": "DING Departures station configuration v1",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema", "version", "stations"],

@@ -390,7 +390,7 @@ pub async fn page(State(web): State<Arc<Web>>) -> Response {
     let t = |de, en| words.t(de, en);
     let title = t("Diagnose", "Diagnostics");
     let mut html = format!(
-        "<!doctype html><html lang=\"{}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta http-equiv=\"refresh\" content=\"10\"><title>{title} · Ding Departures</title><link rel=\"icon\" href=\"/icons/icon.svg\" type=\"image/svg+xml\"><link rel=\"stylesheet\" href=\"/preview.css\"><main><nav aria-label=\"Navigation\"><a href=\"/\">{}</a><a href=\"/panel\">{}</a><a href=\"/debug\" aria-current=\"page\">{title}</a></nav><h1>{title}</h1>",
+        "<!doctype html><html lang=\"{}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta http-equiv=\"refresh\" content=\"10\"><title>{title} · DING Departures</title><link rel=\"icon\" href=\"/icons/icon.svg\" type=\"image/svg+xml\"><link rel=\"stylesheet\" href=\"/preview.css\"><main><nav aria-label=\"Navigation\"><a href=\"/\">{}</a><a href=\"/panel\">{}</a><a href=\"/debug\" aria-current=\"page\">{title}</a></nav><h1>{title}</h1>",
         t("de", "en"),
         t("Abfahrtstafel", "Departure board"),
         t("E-Paper-Simulation", "E-paper simulation"),

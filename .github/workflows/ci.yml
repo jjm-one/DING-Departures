@@ -79,7 +79,7 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           tags: ding-ci:${{ matrix.service }}
           labels: |
-            org.opencontainers.image.title=Ding Departures (${{ matrix.service }})
+            org.opencontainers.image.title=DING Departures (${{ matrix.service }})
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=LGPL-3.0-only
@@ -136,19 +136,21 @@ jobs:
               ;;
             web)
               container=''
-              trap 'if [[ -n $container ]]; then docker rm -f "$container" >/dev/null; fi' EXIT
+              trap 'if [[ -n $container ]]; then docker logs "$container" || true; docker rm -f "$container" >/dev/null; fi' EXIT
               container=$(docker run -d "${hardening[@]}" --publish 127.0.0.1:18080:8080 \
                 -e WEB_ALLOWED_HOSTS=board.example "$image")
-              curl --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 -fsS http://127.0.0.1:18080/api/v1/diagnostics \
+              # Docker's port proxy resets connections until the service listens.
+              curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 5 -fsS http://127.0.0.1:18080/api/v1/diagnostics \
                 | jq -e '.clock.zone == "Europe/Berlin"'
               test "$(curl -sS -H 'Host: board.example:18080' -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = 200
               test "$(curl -sS -H 'Host: external.invalid:18080' -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = 403
               ;;
             public-web)
               container=''
-              trap 'if [[ -n $container ]]; then docker rm -f "$container" >/dev/null; fi' EXIT
+              trap 'if [[ -n $container ]]; then docker logs "$container" || true; docker rm -f "$container" >/dev/null; fi' EXIT
               container=$(docker run -d "${hardening[@]}" --publish 127.0.0.1:18090:8090 "$image")
-              curl --retry 10 --retry-connrefused --retry-delay 1 --max-time 5 -fsS http://127.0.0.1:18090/api/v1/health
+              # Docker's port proxy resets connections until the service listens.
+              curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 5 -fsS http://127.0.0.1:18090/api/v1/health
               curl -fsSI http://127.0.0.1:18090/api/v1/health | grep -qi '^x-api-version: 1'
               curl -fsSI http://127.0.0.1:18090/ | grep -qi "script-src 'self' 'wasm-unsafe-eval'"
               curl -fsSI http://127.0.0.1:18090/app_bg.wasm | grep -qi '^content-type: application/wasm'

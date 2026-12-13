@@ -1,8 +1,8 @@
-# Ding Departures
+# DING Departures
 
-<img src="app/static/icons/icon.svg" width="72" height="72" alt="Ding Departures logo">
+<img src="app/static/icons/icon.svg" width="72" height="72" alt="DING Departures logo">
 
-Ding Departures shows live departures, service notices, and when to leave for stops in the DING transit network around Ulm. It runs in a browser, as an installable web app, and on a Raspberry Pi with a Waveshare e-paper panel.
+DING Departures shows live departures, service notices, and when to leave for stops in the DING transit network around Ulm. It runs in a browser, as an installable web app, and on a Raspberry Pi with a Waveshare e-paper panel.
 
 [Open the public app](https://ding-departures.the-jjm.dev/)
 
@@ -40,4 +40,4 @@ The local board and panel share a collector and can fall back to a cached timeta
 
 ## License
 
-Ding Departures uses the LGPL-3.0-only license. See [LICENSE](LICENSE), [COPYING](COPYING), and the [third-party notices](THIRD_PARTY.md).
+DING Departures uses the LGPL-3.0-only license. See [LICENSE](LICENSE), [COPYING](COPYING), and the [third-party notices](THIRD_PARTY.md).

@@ -1,6 +1,6 @@
 # Board design
 
-Ding Departures uses one renderer for the local board, the public app, and the e-paper panel. The standard layout uses an 800 × 480 grid. The public app uses a 400-pixel-wide portrait layout on upright phones.
+DING Departures uses one renderer for the local board, the public app, and the e-paper panel. The standard layout uses an 800 × 480 grid. The public app uses a 400-pixel-wide portrait layout on upright phones.
 
 ## Board layout
 
@@ -11,7 +11,7 @@ Ding Departures uses one renderer for the local board, the public app, and the e
 | Leave in   | Whole minutes until it is time to walk. Appears when walking guidance is enabled for the stop.                                               |
 | Notices    | DING service notices with a current-page/total-pages counter.                                                                                |
 
-Live departures show whether the service is on time, late, early, or cancelled. Timetable-only departures show the scheduled time. Red marks delays, early departures, and cancellations. Cancelled rows also use a strikethrough.
+Live departures show whether the service is on time (`pünktlich`), late (`+n min`), early (`−n min`), or cancelled. Departures without live data, from the offline timetable, or from stale data show `laut Plan` with the scheduled time. Red marks delays, early departures, and cancellations. Cancelled rows also use a strikethrough.
 
 ## Walking guidance
 

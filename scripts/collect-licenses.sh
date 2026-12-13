@@ -28,7 +28,7 @@ cargo tree --locked -p "$package" $features --target "$target" -e normal,build \
 cargo metadata --locked --format-version 1 > "$metadata"
 
 {
-    printf 'Rust dependency notices for Ding Departures (%s)\n\n' "$service"
+    printf 'Rust dependency notices for DING Departures (%s)\n\n' "$service"
     jq -r --rawfile used "$used" '
       ($used | split("\n")) as $used
       | .packages | sort_by(.name, .version)[] | select(.source != null)

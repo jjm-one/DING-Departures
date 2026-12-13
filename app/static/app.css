@@ -306,6 +306,10 @@ a {
 .time .early {
   color: var(--accent);
 }
+.time .planned {
+  color: var(--quiet);
+  font-weight: 400;
+}
 .when {
   justify-self: end;
   text-align: right;

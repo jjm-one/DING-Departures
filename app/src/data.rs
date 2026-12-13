@@ -186,6 +186,14 @@ impl StopState {
         self.pull.error = None;
         board.pull = self.pull.clone();
         self.board = Some(board);
+        // Stale once the next answer is overdue by STALE_AFTER, so quiet
+        // stops polled every 15 minutes do not read stale in between.
+        let next = refresh_at
+            .unwrap_or(fetched_at)
+            .max(fetched_at + self.interval(fetched_at, false));
+        if let Some(board) = &mut self.board {
+            board.stale_at = board.stale_at.max(next + STALE_AFTER);
+        }
     }
 
     /// Notes a failure; `retry` is the relay's wish when to ask again.
@@ -339,5 +347,20 @@ mod tests {
         }
         assert_eq!(state.interval(now, true), TimeDelta::seconds(15 * 60));
         assert_eq!(state.board.as_ref().unwrap().pull.consecutive_failures, 6);
+        // A quiet stop polled every 15 minutes does not read stale between
+        // polls: stale only once the next answer is 3 minutes overdue.
+        let mut quiet = StopState::default();
+        quiet.succeeded(
+            board(&stop(), &payload(&[]), now, now).unwrap(),
+            now,
+            1,
+            1,
+            false,
+            None,
+        );
+        assert_eq!(
+            quiet.board.as_ref().unwrap().stale_at,
+            now + TimeDelta::minutes(15) + STALE_AFTER
+        );
     }
 }

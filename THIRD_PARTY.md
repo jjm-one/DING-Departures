@@ -1,6 +1,6 @@
 # Third-party notices
 
-Ding Departures contributors hold the 2026 project copyright. The project uses [LGPL-3.0-only](LICENSE), which incorporates the [GPLv3 terms](COPYING).
+DING Departures contributors hold the 2026 project copyright. The project uses [LGPL-3.0-only](LICENSE), which incorporates the [GPLv3 terms](COPYING).
 
 ## Bundled assets and hardware references
 

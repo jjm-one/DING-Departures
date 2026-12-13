@@ -283,7 +283,7 @@ fn departure(
             )
         }
     } else {
-        (text("laut Plan", "as planned").to_owned(), regular(CAPTION))
+        (text("laut Plan", "as scheduled").to_owned(), regular(CAPTION))
     };
     frame.text(
         &status,
@@ -330,7 +330,9 @@ pub fn render_portrait(
         let (index, page) = selection(data, now, pinned);
         (&data.boards[index], options.page.unwrap_or(page))
     });
-    let board = selected.map(|(board, _)| board);
+    // Stale data read "as scheduled", not with old delays.
+    let shown = selected.map(|(board, _)| board.as_shown(now));
+    let board = shown.as_deref();
     let density = options.scale.clamp(1, MAX_SCALE) as f32;
     let mut frame = Frame::sized(palette, density, PORTRAIT_WIDTH, height);
     if options.smooth {

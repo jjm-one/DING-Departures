@@ -68,9 +68,9 @@ pub fn title(app: &App) -> String {
         Route::Debug => t(language, "Diagnose", "Diagnostics").to_owned(),
     };
     if matches!(&app.route, Route::Home) {
-        "Ding Departures".to_owned()
+        "DING Departures".to_owned()
     } else {
-        format!("{page} · Ding Departures")
+        format!("{page} · DING Departures")
     }
 }
 
@@ -117,10 +117,10 @@ fn leave(row: &Departure, now: Time, walk: u16) -> Leave {
 }
 
 fn departure_item(language: Language, row: &Departure, walk: Option<u16>, now: Time) -> Element {
+    // Rounded like the board: early departures read "−n" just like late ones.
     let delay = row
         .predicted_at
-        .map(|predicted| (predicted - row.planned_at).num_minutes())
-        .filter(|minutes| *minutes != 0);
+        .map(|predicted| ((predicted - row.planned_at).num_seconds() as f64 / 60.0).round() as i64);
     let (label, class) = if row.cancelled {
         (
             t(language, "fällt aus", "cancelled").to_owned(),
@@ -178,12 +178,23 @@ fn departure_item(language: Language, row: &Departure, walk: Option<u16>, now: T
             E::new("span")
                 .class("time")
                 .text(&clock(row.planned_at))
-                .maybe(delay.map(|minutes| {
-                    E::new("small")
-                        .class(if minutes > 0 { "late" } else { "early" })
-                        .text(&signed(minutes))
-                        .into()
-                })),
+                .maybe(match delay {
+                    _ if row.cancelled => None,
+                    Some(0) => None,
+                    Some(minutes) => Some(
+                        E::new("small")
+                            .class(if minutes > 0 { "late" } else { "early" })
+                            .text(&signed(minutes))
+                            .into(),
+                    ),
+                    // Without live data nothing says the departure is on time.
+                    None => Some(
+                        E::new("small")
+                            .class("planned")
+                            .text(t(language, "laut Plan", "as scheduled"))
+                            .into(),
+                    ),
+                }),
         )
         .child(E::new("span").class(class).text(&label))
         .into()
@@ -252,7 +263,9 @@ fn card(app: &App, stop: &SavedStop, index: usize) -> Element {
         .stops
         .get(&stop.id)
         .and_then(|state| state.board.as_ref());
-    let rows: Vec<Element> = board
+    let shown = board.map(|board| board.as_shown(now));
+    let rows: Vec<Element> = shown
+        .as_deref()
         .map(|board| {
             board
                 .departures
@@ -359,7 +372,7 @@ pub fn home(app: &App) -> Element {
         .class("page")
         .child(bar(
             language,
-            "Ding Departures",
+            "DING Departures",
             false,
             Some(settings.into()),
         ))
@@ -430,12 +443,13 @@ pub fn board_text(app: &App) -> Element {
         .stops
         .get(id)
         .and_then(|state| state.board.as_ref())
+        .map(|board| board.as_shown(now))
         .map(|board| {
             board
                 .departures
                 .iter()
                 .filter(|row| row.effective() > now)
-                .filter(|row| !hidden(board, row, now))
+                .filter(|row| !hidden(&board, row, now))
                 .take(8)
                 .map(|row| departure_item(language, row, walk, now))
                 .collect()
