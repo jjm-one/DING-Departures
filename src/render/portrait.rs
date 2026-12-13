@@ -283,7 +283,10 @@ fn departure(
             )
         }
     } else {
-        (text("laut Plan", "as scheduled").to_owned(), regular(CAPTION))
+        (
+            text("laut Plan", "as scheduled").to_owned(),
+            regular(CAPTION),
+        )
     };
     frame.text(
         &status,
