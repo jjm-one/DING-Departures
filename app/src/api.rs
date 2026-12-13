@@ -19,6 +19,8 @@ pub struct Answer {
     pub fetched_at: Option<Time>,
     /// The relay could not ask DING and served an older answer.
     pub stale: bool,
+    /// Not before this time: when the relay's answer goes stale.
+    pub refresh_at: Option<Time>,
     pub bytes: usize,
 }
 
@@ -74,6 +76,9 @@ pub async fn get_with_signal(url: &str, signal: Option<&AbortSignal>) -> Result<
             .and_then(|value| DateTime::parse_from_rfc3339(&value).ok())
             .map(|time| time.with_timezone(&Utc)),
         stale: header("x-stale").is_some(),
+        refresh_at: header("x-refresh-after")
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .map(|seconds| Utc::now() + TimeDelta::seconds(seconds.clamp(1, 3600))),
         bytes: bytes.len(),
     })
 }

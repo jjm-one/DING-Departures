@@ -119,18 +119,33 @@ fn lead(board: &Board, now: Time) -> Option<i64> {
 }
 
 impl StopState {
-    /// How often to ask while the stop is on screen: every 30 seconds when
-    /// leaving soon (the relay shares answers for 20), otherwise every
-    /// minute, and every two minutes when nothing is due within 35 minutes;
-    /// longer after failures.
+    /// How often to ask while the stop is on screen, by the time until
+    /// leaving: within 20 minutes every minute on the board (two on the
+    /// overview), then 2, 5 and 15 minutes as departures move further away
+    /// or there are none. A wait never runs past the moment the next
+    /// departure comes within 20 minutes. Failures double the wait, up to
+    /// 15 minutes. The relay's own wait (`retry_at`) comes on top.
     pub fn interval(&self, now: Time, on_board: bool) -> TimeDelta {
-        let base = match self.board.as_ref().and_then(|board| lead(board, now)) {
-            Some(seconds) if on_board && seconds < 20 * 60 => 30,
-            Some(seconds) if seconds > 35 * 60 => 120,
-            _ => 60,
+        let lead = self.board.as_ref().and_then(|board| lead(board, now));
+        let tier: i64 = match lead {
+            None => 15 * 60,
+            Some(seconds) if seconds < 20 * 60 => {
+                if on_board {
+                    60
+                } else {
+                    2 * 60
+                }
+            }
+            Some(seconds) if seconds < 45 * 60 => 2 * 60,
+            Some(seconds) if seconds < 90 * 60 => 5 * 60,
+            Some(_) => 15 * 60,
+        };
+        let base = match lead {
+            Some(seconds) if seconds >= 20 * 60 => tier.min((seconds - 20 * 60).max(60)),
+            _ => tier,
         };
         let failures = self.pull.consecutive_failures.min(4);
-        TimeDelta::seconds((base << failures).min(300))
+        TimeDelta::seconds((base << failures).min(15 * 60))
     }
 
     /// Whether to ask now.
@@ -150,7 +165,7 @@ impl StopState {
         self.pull.attempts += 1;
     }
 
-    /// Notes a good answer.
+    /// Notes a good answer; `refresh_at` is when the relay's copy goes stale.
     pub fn succeeded(
         &mut self,
         mut board: Board,
@@ -158,9 +173,10 @@ impl StopState {
         elapsed_ms: u64,
         bytes: usize,
         stale: bool,
+        refresh_at: Option<Time>,
     ) {
         self.loading = false;
-        self.retry_at = None;
+        self.retry_at = refresh_at;
         self.bytes = bytes;
         self.relayed_stale = stale;
         self.pull.succeeded_at = Some(fetched_at);
@@ -268,20 +284,52 @@ mod tests {
         assert!(state.due(now, true));
         state.started(now);
         assert!(!state.due(now + TimeDelta::minutes(5), true));
-        // Leaving in 9 minutes: every 30 s on the board, every minute on the
+        // Leaving in 9 minutes: every minute on the board, every two on the
         // overview.
         let soon = board(&stop(), &payload(&[14]), now, now).unwrap();
-        state.succeeded(soon, now, 120, 2048, false);
-        assert_eq!(state.interval(now, true), TimeDelta::seconds(30));
-        assert_eq!(state.interval(now, false), TimeDelta::seconds(60));
-        assert!(state.due(now + TimeDelta::seconds(30), true));
+        state.succeeded(soon.clone(), now, 120, 2048, false, None);
+        assert_eq!(state.interval(now, true), TimeDelta::seconds(60));
+        assert_eq!(state.interval(now, false), TimeDelta::seconds(120));
+        assert!(state.due(now + TimeDelta::seconds(60), true));
         assert_eq!(state.board.as_ref().unwrap().pull.successes, 1);
-        // Nothing within 35 minutes: every two minutes.
-        let later = board(&stop(), &payload(&[50]), now, now).unwrap();
-        state.succeeded(later, now, 120, 2048, false);
-        assert_eq!(state.interval(now, true), TimeDelta::seconds(120));
-        // Failures double the interval, up to five minutes, and the relay's
+        // The relay's wait until its copy goes stale is kept.
+        state.succeeded(
+            soon,
+            now,
+            120,
+            2048,
+            false,
+            Some(now + TimeDelta::seconds(90)),
+        );
+        assert!(!state.due(now + TimeDelta::seconds(60), true));
+        assert!(state.due(now + TimeDelta::seconds(90), true));
+        // The walk is 5 minutes. Leaving in 30 minutes: every two minutes,
+        // but never past 20 minutes before leaving; in 50, every five;
+        // nothing to leave for: 15 minutes.
+        let tier = |minute: u32| {
+            let mut state = StopState::default();
+            state.succeeded(
+                board(&stop(), &payload(&[minute]), now, now).unwrap(),
+                now,
+                1,
+                1,
+                false,
+                None,
+            );
+            state.interval(now, true).num_seconds()
+        };
+        assert_eq!(tier(35), 2 * 60);
+        assert_eq!(tier(26), 60);
+        assert_eq!(tier(55), 5 * 60);
+        assert_eq!(
+            StopState::default().interval(now, true).num_seconds(),
+            15 * 60
+        );
+        // Failures double the interval, up to 15 minutes, and the relay's
         // wish to wait is kept.
+        let later = board(&stop(), &payload(&[40]), now, now).unwrap();
+        state.succeeded(later, now, 120, 2048, false, None);
+        assert_eq!(state.interval(now, true), TimeDelta::seconds(120));
         state.started(now);
         state.failed("HTTP 503".into(), 30, Some(now + TimeDelta::seconds(90)));
         assert_eq!(state.interval(now, true), TimeDelta::seconds(240));
@@ -289,7 +337,7 @@ mod tests {
         for _ in 0..5 {
             state.failed("HTTP 503".into(), 30, None);
         }
-        assert_eq!(state.interval(now, true), TimeDelta::seconds(300));
+        assert_eq!(state.interval(now, true), TimeDelta::seconds(15 * 60));
         assert_eq!(state.board.as_ref().unwrap().pull.consecutive_failures, 6);
     }
 }

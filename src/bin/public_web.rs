@@ -34,11 +34,12 @@ use std::{
 
 use tokio::sync::{Semaphore, watch};
 
-/// Departures are fetched again after this long; everyone viewing a stop
-/// shares one request.
-const DEPARTURES_FRESH: Duration = Duration::from_secs(20);
-/// Older departures are still served while DING cannot be asked.
-const DEPARTURES_STALE: Duration = Duration::from_secs(600);
+/// DING is asked for one stop at most this often, whatever the language.
+const STOP_FLOOR: Duration = Duration::from_secs(60);
+/// Departure answers stay fresh for a tier chosen by the stop's next
+/// departure (see `departures_ttl`); older ones are still served for this
+/// long while DING cannot be asked.
+const DEPARTURES_GRACE: Duration = Duration::from_secs(600);
 /// Stop finder answers rarely change.
 const STOPS_FRESH: Duration = Duration::from_secs(3600);
 const CACHE_ENTRIES: usize = 512;
@@ -81,6 +82,45 @@ struct Answer {
     fetched_at: DateTime<Utc>,
     plain: Bytes,
     gzip: Bytes,
+    /// Served without asking DING for this long.
+    fresh_for: Duration,
+    /// Kept as a fallback for this long.
+    keep_for: Duration,
+}
+
+impl Answer {
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < self.fresh_for
+    }
+
+    fn kept(&self) -> bool {
+        self.at.elapsed() < self.keep_for
+    }
+
+    /// Seconds until the answer goes stale: when a viewer should ask again.
+    fn refresh_after(&self) -> u64 {
+        self.fresh_for
+            .saturating_sub(self.at.elapsed())
+            .as_secs()
+            .max(1)
+    }
+}
+
+/// How long a departure answer stays fresh, by the time until the stop's
+/// next departure: the further away, the longer. A refresh is never put off
+/// past the moment that departure comes within 20 minutes.
+fn departures_ttl(next: Option<chrono::TimeDelta>) -> Duration {
+    let Some(lead) = next.map(|lead| lead.num_seconds().max(0) as u64) else {
+        return Duration::from_secs(15 * 60);
+    };
+    let tier = match lead / 60 {
+        0..20 => 60,
+        20..45 => 2 * 60,
+        45..90 => 5 * 60,
+        _ => 15 * 60,
+    };
+    let until_near = lead.saturating_sub(20 * 60);
+    Duration::from_secs(tier.min(until_near).max(STOP_FLOOR.as_secs()))
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -90,10 +130,18 @@ enum Endpoint {
 }
 
 impl Endpoint {
-    fn lifetime(self) -> Duration {
+    /// Freshness and fallback lifetime of an answer.
+    fn lifetimes(self, plain: &[u8], now: DateTime<Utc>) -> (Duration, Duration) {
         match self {
-            Self::Departures => DEPARTURES_STALE,
-            Self::Stops => STOPS_FRESH,
+            Self::Departures => {
+                let next = serde_json::from_slice::<serde_json::Value>(plain)
+                    .ok()
+                    .and_then(|payload| feed::next_departure(&payload, now))
+                    .map(|at| at - now);
+                let fresh = departures_ttl(next);
+                (fresh, fresh + DEPARTURES_GRACE)
+            }
+            Self::Stops => (STOPS_FRESH, STOPS_FRESH),
         }
     }
 }
@@ -106,9 +154,9 @@ struct Cache {
 
 impl Cache {
     /// Expires cache entries and releases their plain and gzip byte budget.
-    fn prune(&mut self, lifetime: Duration) {
+    fn prune(&mut self) {
         self.entries.retain(|_, answer| {
-            let keep = answer.at.elapsed() < lifetime;
+            let keep = answer.kept();
             if !keep {
                 self.bytes -= answer.plain.len() + answer.gzip.len();
             }
@@ -117,8 +165,8 @@ impl Cache {
     }
 
     /// Evicts the oldest entries as needed to fit the cache byte and entry limits.
-    fn insert(&mut self, key: String, answer: Answer, lifetime: Duration) {
-        self.prune(lifetime);
+    fn insert(&mut self, key: String, answer: Answer) {
+        self.prune();
         let size = answer.plain.len() + answer.gzip.len();
         if size > CACHE_BYTES {
             return;
@@ -181,6 +229,9 @@ struct Counters {
     files: u64,
     api: u64,
     limited: u64,
+    /// Departure requests answered from cache because the stop was asked
+    /// for within the last minute.
+    throttled: u64,
     cache_hits: u64,
     stale_answers: u64,
     upstream_requests: u64,
@@ -200,6 +251,8 @@ struct Server {
     departures: Mutex<Cache>,
     stops: Mutex<Cache>,
     pending: Mutex<Pending>,
+    /// When DING was last asked for each stop.
+    asked: Mutex<HashMap<String, Instant>>,
     clients: Mutex<HashMap<IpAddr, Bucket>>,
     upstream: Mutex<Bucket>,
     backoff_until: Mutex<Option<Instant>>,
@@ -421,7 +474,8 @@ async fn api_limit(
     next.run(request).await
 }
 
-fn json_answer(answer: &Answer, headers: &HeaderMap, stale: bool) -> Response {
+/// `refresh` tells the app how many seconds to wait before asking again.
+fn json_answer(answer: &Answer, headers: &HeaderMap, stale: bool, refresh: u64) -> Response {
     let (encoding, bytes) = body(&answer.plain, Some(&answer.gzip), headers);
     let mut response = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
     let headers = response.headers_mut();
@@ -436,6 +490,7 @@ fn json_answer(answer: &Answer, headers: &HeaderMap, stale: bool) -> Response {
     if stale {
         headers.insert("x-stale", HeaderValue::from_static("1"));
     }
+    headers.insert("x-refresh-after", HeaderValue::from(refresh.max(1)));
     response
 }
 
@@ -459,6 +514,8 @@ enum Upstream {
     Answer(Answer),
     /// Not asked: DING asked to wait, or the budget is spent.
     Busy(u64),
+    /// Not asked: the stop was asked for within the last minute.
+    Throttled(u64),
     Failed(String, u64),
 }
 
@@ -479,6 +536,8 @@ impl Server {
 
     /// Joins an existing request for the same key or starts a bounded upstream request.
     /// The shared task completes even if one viewer disconnects.
+    // Errors are only the small `Busy` and `Throttled` variants.
+    #[allow(clippy::result_large_err)]
     fn start_request(
         self: &Arc<Self>,
         endpoint: Endpoint,
@@ -496,6 +555,20 @@ impl Server {
         {
             return Err(Upstream::Busy((until - now).as_secs() + 1));
         }
+        // Departure keys are `<lang>:<stop>`; the floor is per stop.
+        let stop = (endpoint == Endpoint::Departures).then(|| {
+            key.1
+                .split_once(':')
+                .map_or(key.1.as_str(), |(_, stop)| stop)
+        });
+        if let Some(stop) = stop
+            && let Some(last) = lock(&self.asked).get(stop)
+            && let Some(left) = STOP_FLOOR.checked_sub(now.saturating_duration_since(*last))
+            && !left.is_zero()
+        {
+            lock(&self.counters).throttled += 1;
+            return Err(Upstream::Throttled(left.as_secs() + 1));
+        }
         let permit = self
             .slots
             .clone()
@@ -503,6 +576,13 @@ impl Server {
             .map_err(|_| Upstream::Busy(1))?;
         if !lock(&self.upstream).take(UPSTREAM_PER_MINUTE, UPSTREAM_PER_MINUTE / 60.0, now) {
             return Err(Upstream::Busy(2));
+        }
+        if let Some(stop) = stop {
+            let mut asked = lock(&self.asked);
+            if asked.len() >= CACHE_ENTRIES {
+                asked.retain(|_, at| now.saturating_duration_since(*at) < STOP_FLOOR);
+            }
+            asked.insert(stop.to_owned(), now);
         }
         let query: Vec<_> = query
             .iter()
@@ -520,13 +600,9 @@ impl Server {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect();
-            let result = server.ask(url, &query).await;
+            let result = server.ask(endpoint, url, &query).await;
             if let Upstream::Answer(answer) = &result {
-                lock(server.cache(endpoint)).insert(
-                    key.1.clone(),
-                    answer.clone(),
-                    endpoint.lifetime(),
-                );
+                lock(server.cache(endpoint)).insert(key.1.clone(), answer.clone());
             }
             sender.send_replace(Some(result));
             lock(&server.pending).remove(&key);
@@ -552,7 +628,7 @@ impl Server {
     }
 
     /// Measures an upstream attempt, encodes the answer, and records the relay backoff.
-    async fn ask(&self, url: &str, query: &[(&str, &str)]) -> Upstream {
+    async fn ask(&self, endpoint: Endpoint, url: &str, query: &[(&str, &str)]) -> Upstream {
         let started = Instant::now();
         let result = self.fetch(url, query).await;
         {
@@ -564,11 +640,16 @@ impl Server {
         match result {
             Ok(plain) => {
                 let fetched_at = Utc::now();
-                match tokio::task::spawn_blocking(move || Answer {
-                    at: Instant::now(),
-                    fetched_at,
-                    gzip: gzip(&plain),
-                    plain,
+                match tokio::task::spawn_blocking(move || {
+                    let (fresh_for, keep_for) = endpoint.lifetimes(&plain, fetched_at);
+                    Answer {
+                        at: Instant::now(),
+                        fetched_at,
+                        gzip: gzip(&plain),
+                        plain,
+                        fresh_for,
+                        keep_for,
+                    }
                 })
                 .await
                 {
@@ -678,21 +759,28 @@ async fn departures(
     let language = language(query.lang.as_deref());
     // Answers differ by language, so each has its own cache entry.
     let key = format!("{}:{stop}", feed::language_code(language));
-    let cached = lock(&server.departures).entries.get(&key).cloned();
-    if let Some(answer) = cached
-        .as_ref()
-        .filter(|answer| answer.at.elapsed() < DEPARTURES_FRESH)
-    {
+    let (cached, other) = {
+        let cache = lock(&server.departures);
+        let other = format!("{}:{stop}", language.pick("en", "de"));
+        (
+            cache.entries.get(&key).cloned(),
+            cache.entries.get(&other).cloned(),
+        )
+    };
+    if let Some(answer) = cached.as_ref().filter(|answer| answer.fresh()) {
         lock(&server.counters).cache_hits += 1;
-        return json_answer(answer, &headers, false);
+        return json_answer(answer, &headers, false, answer.refresh_after());
     }
+    // Without a fresh answer: the last one in this language, or else the
+    // stop's answer in the other language, until DING may be asked again.
     let stale = |server: &Server, retry: u64, message: &str| match cached
         .as_ref()
-        .filter(|answer| answer.at.elapsed() < DEPARTURES_STALE)
+        .filter(|answer| answer.kept())
+        .or(other.as_ref().filter(|answer| answer.kept()))
     {
         Some(answer) => {
             lock(&server.counters).stale_answers += 1;
-            json_answer(answer, &headers, true)
+            json_answer(answer, &headers, true, retry)
         }
         None => failure(StatusCode::SERVICE_UNAVAILABLE, message, Some(retry)),
     };
@@ -704,8 +792,11 @@ async fn departures(
         )
         .await
     {
-        Upstream::Answer(answer) => json_answer(&answer, &headers, false),
+        Upstream::Answer(answer) => json_answer(&answer, &headers, false, answer.refresh_after()),
         Upstream::Busy(retry) => stale(&server, retry, "DING is busy; try again shortly"),
+        Upstream::Throttled(retry) => {
+            stale(&server, retry, "Stop was just asked for; try again shortly")
+        }
         Upstream::Failed(message, retry) => stale(&server, retry, &message),
     }
 }
@@ -738,18 +829,18 @@ async fn stops(
     if let Some(answer) = lock(&server.stops)
         .entries
         .get(&key)
-        .filter(|answer| answer.at.elapsed() < STOPS_FRESH)
+        .filter(|answer| answer.fresh())
         .cloned()
     {
         lock(&server.counters).cache_hits += 1;
-        return json_answer(&answer, &headers, false);
+        return json_answer(&answer, &headers, false, answer.refresh_after());
     }
     match server
         .relay(Endpoint::Stops, key, &feed::stops_query(&name, language))
         .await
     {
-        Upstream::Answer(answer) => json_answer(&answer, &headers, false),
-        Upstream::Busy(retry) => failure(
+        Upstream::Answer(answer) => json_answer(&answer, &headers, false, answer.refresh_after()),
+        Upstream::Busy(retry) | Upstream::Throttled(retry) => failure(
             StatusCode::SERVICE_UNAVAILABLE,
             "DING is busy; try again shortly",
             Some(retry),
@@ -776,7 +867,8 @@ async fn status(State(server): State<Arc<Server>>) -> Response {
         "upstream_in_flight": UPSTREAM_PARALLEL - server.slots.available_permits(),
         "upstream_backoff_seconds": backoff,
         "limits": {
-            "departures_fresh_seconds": DEPARTURES_FRESH.as_secs(),
+            "departures_fresh_seconds": [60, 2 * 60, 5 * 60, 15 * 60],
+            "stop_floor_seconds": STOP_FLOOR.as_secs(),
             "upstream_per_minute": UPSTREAM_PER_MINUTE,
             "client_burst": CLIENT_BURST,
             "client_per_second": CLIENT_PER_SECOND,
@@ -929,6 +1021,7 @@ async fn main() -> Result<()> {
         backoff_until: Mutex::default(),
         slots: Arc::new(Semaphore::new(UPSTREAM_PARALLEL)),
         pending: Mutex::default(),
+        asked: Mutex::default(),
         counters: Mutex::default(),
         started_at: Utc::now(),
         started: now,
@@ -938,8 +1031,8 @@ async fn main() -> Result<()> {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let Some(server) = weak.upgrade() else { break };
-            lock(&server.departures).prune(DEPARTURES_STALE);
-            lock(&server.stops).prune(STOPS_FRESH);
+            lock(&server.departures).prune();
+            lock(&server.stops).prune();
         }
     });
     let relay = Router::new()
@@ -1021,15 +1114,41 @@ mod tests {
             fetched_at: Utc::now(),
             plain: Bytes::from(vec![0; CACHE_BYTES / 3]),
             gzip: Bytes::from(vec![0; CACHE_BYTES / 4]),
+            fresh_for: Duration::from_secs(60),
+            keep_for: Duration::from_secs(600),
         };
-        cache.insert("old".into(), answer.clone(), DEPARTURES_STALE);
-        cache.insert("new".into(), Answer { at: now, ..answer }, DEPARTURES_STALE);
+        cache.insert("old".into(), answer.clone());
+        cache.insert(
+            "new".into(),
+            Answer {
+                at: now,
+                ..answer.clone()
+            },
+        );
         assert!(!cache.entries.contains_key("old"));
         assert!(cache.entries.contains_key("new"));
         assert_eq!(cache.bytes, CACHE_BYTES / 3 + CACHE_BYTES / 4);
-        cache.prune(Duration::ZERO);
+        cache.entries.get_mut("new").unwrap().keep_for = Duration::ZERO;
+        cache.prune();
         assert!(cache.entries.is_empty());
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn departure_ttl_grows_when_nothing_leaves_soon() {
+        let ttl =
+            |minutes: i64| departures_ttl(Some(chrono::TimeDelta::minutes(minutes))).as_secs();
+        assert_eq!(ttl(0), 60);
+        assert_eq!(ttl(19), 60);
+        // Capped so the stop is asked again once its departure is 20 min away.
+        assert_eq!(ttl(21), 60);
+        assert_eq!(ttl(23), 2 * 60);
+        assert_eq!(ttl(30), 2 * 60);
+        assert_eq!(ttl(45), 5 * 60);
+        assert_eq!(ttl(60), 5 * 60);
+        assert_eq!(ttl(90), 15 * 60);
+        assert_eq!(ttl(30 * 60), 15 * 60);
+        assert_eq!(departures_ttl(None).as_secs(), 15 * 60);
     }
 
     #[test]

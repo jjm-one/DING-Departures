@@ -344,3 +344,25 @@ fn clients_are_limited() {
     // Static files are not limited.
     assert!(server.get("/", "").0.starts_with("http/1.1 200"));
 }
+
+#[test]
+fn a_stop_is_asked_for_at_most_once_a_minute_in_any_language() {
+    let ding = Ding::start();
+    let server = Server::start(&ding);
+    let (head, _) = server.get("/api/departures?stop=de%3A08421%3A1352&lang=de", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("x-refresh-after: "), "{head}");
+    assert!(!head.contains("x-stale"), "{head}");
+    // The other language within the minute gets the cached answer, marked
+    // stale, with the wait until DING may be asked again.
+    let (head, body) = server.get("/api/departures?stop=de%3A08421%3A1352&lang=en", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("x-stale: 1"), "{head}");
+    assert!(head.contains("x-refresh-after: "), "{head}");
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(json["departureList"].is_array());
+    assert_eq!(ding.departures.load(Ordering::SeqCst), 1);
+    let (_, body) = server.get("/api/status", "");
+    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["counters"]["throttled"], 1);
+}

@@ -35,7 +35,7 @@ The service worker caches the app shell and assets for offline use. Departure an
 
 | Endpoint                                     | Purpose                         | Cache                                                                                                         |
 | -------------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `/api/v1/departures?stop=<id>&lang=<de\|en>` | Departure monitor               | Shared per stop and language for 20 seconds. Answers remain eligible for stale fallback for up to 10 minutes. |
+| `/api/v1/departures?stop=<id>&lang=<de\|en>` | Departure monitor               | Shared per stop and language for 1–15 minutes, by the next departure (see below). Kept 10 minutes longer as stale fallback. |
 | `/api/v1/stops?q=<name>&lang=<de\|en>`       | Stop search for 2–60 characters | Shared per query and language for one hour.                                                                   |
 | `/api/v1/status`                             | Server counters for diagnostics | Uncached.                                                                                                     |
 
@@ -43,7 +43,20 @@ The [API versioning guide](api.md) describes the version header and compatibilit
 
 The relay forwards the chosen language to DING. It serves gzip when the client accepts it and shares upstream requests for matching concurrent queries. Each endpoint cache allows up to 512 entries and 16 MiB across plain and gzip copies.
 
-The relay allows four upstream requests at once, with a burst allowance of 90 and a refill rate of 90 per minute. It accepts both forms of `Retry-After` and caps the wait at one hour. Each client has a burst allowance of 30 API requests and a refill rate of one per second. The app polls at intervals of 30 seconds to two minutes depending on board activity and departure times, and backs off after failures.
+### Request and cache tiers
+
+The relay asks DING for a stop at most once a minute, in any language. Within that minute, other requests for the stop get the cached answer, or the other language's answer marked `x-stale`. Every answer carries `x-refresh-after`, the seconds until the relay's copy goes stale, and the app does not ask again before then.
+
+| Next departure (relay) / time until leaving (app) | Relay cache TTL | App polling on a board | App polling on the overview |
+| ------------------------------------------------- | --------------- | ---------------------- | --------------------------- |
+| Under 20 minutes                                  | 1 minute        | 1 minute               | 2 minutes                   |
+| 20–45 minutes                                     | 2 minutes       | 2 minutes              | 2 minutes                   |
+| 45–90 minutes                                     | 5 minutes       | 5 minutes              | 5 minutes                   |
+| Over 90 minutes, or none                          | 15 minutes      | 15 minutes             | 15 minutes                  |
+
+Neither waits past the moment the next departure comes within 20 minutes, and neither waits less than one minute. The relay counts any non-cancelled departure at the stop. The app counts the filtered departures it shows, minus the walking time. Failures double the app's wait up to 15 minutes. Hidden tabs do not poll.
+
+The relay allows four upstream requests at once, with a burst allowance of 90 and a refill rate of 90 per minute. It accepts both forms of `Retry-After` and caps the wait at one hour. Each client has a burst allowance of 30 API requests and a refill rate of one per second. The app polls according to the tiers above and backs off after failures.
 
 ## Deploy the public app
 

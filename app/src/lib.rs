@@ -527,7 +527,14 @@ fn fetch_departures(id: String) {
                             state.services = Some(feed::service_catalog(&answer.json));
                             state.last_payload =
                                 (answer.bytes <= 256 * 1024).then_some(answer.json);
-                            state.succeeded(board, fetched_at, elapsed, answer.bytes, answer.stale)
+                            state.succeeded(
+                                board,
+                                fetched_at,
+                                elapsed,
+                                answer.bytes,
+                                answer.stale,
+                                answer.refresh_at,
+                            )
                         }
                         Err(error) => state.failed(error.to_string(), elapsed, None),
                     }

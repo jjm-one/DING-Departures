@@ -147,6 +147,25 @@ fn gather(node: &Value, notices: &mut Vec<Notice>) {
     }
 }
 
+/// The earliest departure after `now` in a departure monitor answer, of any
+/// service and not cancelled; predicted where DING has a prediction.
+pub fn next_departure(payload: &Value, now: Time) -> Option<Time> {
+    payload["departureList"]
+        .as_array()?
+        .iter()
+        .filter(|row| {
+            !text(row, "realtimeTripStatus")
+                .unwrap_or("")
+                .split('|')
+                .any(|value| value.contains("CANCEL") || value == "DELETED")
+        })
+        .filter_map(|row| {
+            timestamp(&row["realDateTime"], now).or_else(|| timestamp(&row["dateTime"], now))
+        })
+        .filter(|at| *at > now)
+        .min()
+}
+
 /// Turns a DING response into departures and notices for `station`.
 pub fn parse(payload: &Value, station: &Station, now: Time) -> Result<Live> {
     let point = &payload["dm"]["points"]["point"];
