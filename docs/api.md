@@ -2,6 +2,8 @@
 
 ## HTTP API
 
+Public API requests may carry `X-Client-Id`, 32 hex digits a browser makes once, so the relay can count distinct users. Answers from the relay's caches carry `X-Cache: hit`, `fetched`, or `stale`.
+
 Use the version in the URL to choose the request and response contract. Responses from the v1 handlers carry `X-API-Version: 1`, including errors. An unsupported URL version returns HTTP 404. The health endpoint at `/health` remains available for probes.
 
 | App    | GET endpoint                                          | Response                                                              |

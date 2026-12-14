@@ -42,6 +42,8 @@ pub mod render;
 pub mod timetable;
 #[cfg(feature = "render")]
 pub mod typeset;
+#[cfg(feature = "public-web")]
+pub mod usage;
 
 /// Handles `--version` (prints it and returns `true`) and accepts `--health`,
 /// which the services check themselves; anything else is an error.

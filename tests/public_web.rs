@@ -160,7 +160,8 @@ impl Server {
             .env(
                 "PUBLIC_WEB_SWU_BASE",
                 format!("http://127.0.0.1:{}/mobility/v1", ding.port),
-            );
+            )
+            .env("PUBLIC_WEB_DATA", root.join("data"));
         let (child, port) = spawn_on_free_port(command);
         let server = Self { child, port, root };
         for _ in 0..100 {
@@ -442,4 +443,38 @@ fn spawn_on_free_port(mut command: Command) -> (Child, u16) {
             panic!("server did not report its address");
         }
     }
+}
+
+#[test]
+fn distinct_clients_are_counted_and_logged_without_their_ids() {
+    let ding = Ding::start();
+    let server = Server::start(&ding);
+    let a = "0123456789abcdef0123456789abcdef";
+    let b = "fedcba9876543210fedcba9876543210";
+    for client in [a, a, b] {
+        let (head, _) = server.get(
+            "/api/v1/stops?q=Ehinger",
+            &format!("X-Client-Id: {client}\r\n"),
+        );
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+    }
+    let (head, _) = server.get("/api/v1/stops?q=Ehinger", "");
+    assert!(head.contains("x-cache: hit"), "{head}");
+    let (_, body) = server.get("/api/v1/status", "");
+    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let distinct = &status["usage"]["distinct_clients"];
+    assert_eq!(distinct["hour"], 2);
+    assert_eq!(distinct["month"], 2);
+    assert_eq!(status["counters"]["ding_requests"], 1);
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains(a) && !text.contains(b));
+    let log = fs::read_to_string(server.root.join("data/access.log")).unwrap();
+    // Four searches and the status request.
+    assert_eq!(log.lines().count(), 5, "{log}");
+    assert!(log.contains(" 200 /api/v1/stops?q=Ehinger "), "{log}");
+    assert!(
+        log.lines().nth(3).unwrap().ends_with("cache=hit client=-"),
+        "{log}"
+    );
+    assert!(!log.contains(a) && !log.contains(b));
 }

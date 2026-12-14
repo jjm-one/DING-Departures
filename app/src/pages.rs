@@ -117,10 +117,8 @@ fn leave(row: &Departure, now: Time, walk: u16) -> Leave {
 }
 
 fn departure_item(language: Language, row: &Departure, walk: Option<u16>, now: Time) -> Element {
-    // Rounded like the board: early departures read "−n" just like late ones.
-    let delay = row
-        .predicted_at
-        .map(|predicted| ((predicted - row.planned_at).num_seconds() as f64 / 60.0).round() as i64);
+    // Rounded like the board: early running reads at least "−1".
+    let delay = row.delay_minutes();
     let (label, class) = if row.cancelled {
         (
             t(language, "fällt aus", "cancelled").to_owned(),
@@ -1512,8 +1510,16 @@ pub fn debug_sections(app: &App) -> Vec<Element> {
                     ),
                     format!(
                         "{} / {}",
-                        number(&counters["upstream_requests"]),
-                        number(&counters["upstream_failures"])
+                        number(&counters["ding_requests"]),
+                        number(&counters["ding_failures"])
+                    ),
+                ),
+                row(
+                    t(language, "SWU-Anfragen / Fehler", "SWU requests / failures"),
+                    format!(
+                        "{} / {}",
+                        number(&counters["swu_requests"]),
+                        number(&counters["swu_failures"])
                     ),
                 ),
                 row(
@@ -1589,6 +1595,79 @@ pub fn debug_sections(app: &App) -> Vec<Element> {
         )],
     };
     sections.push(section(t(language, "Server", "Server"), server));
+    if let Some(usage) = app.server.status.as_ref().map(|status| &status["usage"]) {
+        let distinct = &usage["distinct_clients"];
+        let window = &usage["last_window"];
+        let mut rows = vec![row(
+            t(
+                language,
+                "Verschiedene Nutzer: Stunde / Tag / Woche / Monat",
+                "Distinct users: hour / day / week / month",
+            ),
+            format!(
+                "{} / {} / {} / {}",
+                number(&distinct["hour"]),
+                number(&distinct["day"]),
+                number(&distinct["week"]),
+                number(&distinct["month"])
+            ),
+        )];
+        if window.is_object() {
+            let minutes = window["started_at"]
+                .as_str()
+                .zip(window["ended_at"].as_str())
+                .and_then(|(start, end)| {
+                    Some((end.parse::<Time>().ok()? - start.parse::<Time>().ok()?).num_minutes())
+                })
+                .unwrap_or(0);
+            let spread = &window["per_client"];
+            rows.extend([
+                row(
+                    t(
+                        language,
+                        "Letzte Auswertung: Zeitraum",
+                        "Last summary: period",
+                    ),
+                    format!("{minutes} min"),
+                ),
+                row(
+                    t(
+                        language,
+                        "Anfragen / Nutzer / aus dem Zwischenspeicher",
+                        "Requests / users / from cache",
+                    ),
+                    format!(
+                        "{} / {} / {}",
+                        number(&window["requests"]),
+                        number(&window["clients"]),
+                        number(&window["cache_hits"])
+                    ),
+                ),
+                row(
+                    t(
+                        language,
+                        "Anfragen je Nutzer: höchstens / Mittel / Median",
+                        "Requests per user: max / mean / median",
+                    ),
+                    format!(
+                        "{} / {} / {}",
+                        number(&spread["max"]),
+                        number(&spread["mean"]),
+                        number(&spread["median"])
+                    ),
+                ),
+                row(
+                    t(language, "An DING / an SWU", "To DING / to SWU"),
+                    format!(
+                        "{} / {}",
+                        number(&window["ding_requests"]),
+                        number(&window["swu_requests"])
+                    ),
+                ),
+            ]);
+        }
+        sections.push(section(t(language, "Nutzung", "Usage"), rows));
+    }
     for stop in &app.settings.stops {
         let state = app.stops.get(&stop.id).cloned().unwrap_or_default();
         let pull = &state.pull;

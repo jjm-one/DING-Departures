@@ -64,6 +64,19 @@ impl Departure {
         self.predicted_at.unwrap_or(self.planned_at)
     }
 
+    /// The deviation in whole minutes, `None` without a prediction. Late
+    /// runs round to the nearest minute; early runs round up to a full
+    /// minute, so any early running reads at least "−1 min" and nobody
+    /// misses a service that leaves ahead of the timetable.
+    pub fn delay_minutes(&self) -> Option<i64> {
+        let seconds = (self.predicted_at? - self.planned_at).num_seconds();
+        Some(if seconds < 0 {
+            -((-seconds + 59) / 60)
+        } else {
+            (seconds + 30) / 60
+        })
+    }
+
     /// Board order: the next actual departure first. Equal actual times keep
     /// the timetable order, then the line, so the order never flickers.
     pub fn chronological(&self, other: &Self) -> std::cmp::Ordering {
@@ -326,6 +339,33 @@ mod tests {
                 "same, later plan"
             ]
         );
+    }
+
+    #[test]
+    fn early_running_rounds_up_to_a_full_minute() {
+        let planned: Time = "2026-12-14T15:12:00Z".parse().unwrap();
+        let delay = |seconds: i64| {
+            Departure {
+                line: "2".into(),
+                destination: "Kuhberg".into(),
+                platform: "C".into(),
+                vehicle: None,
+                planned_at: planned,
+                predicted_at: Some(planned + chrono::TimeDelta::seconds(seconds)),
+                cancelled: false,
+            }
+            .delay_minutes()
+            .unwrap()
+        };
+        assert_eq!(delay(0), 0);
+        assert_eq!(delay(-1), -1);
+        assert_eq!(delay(-40), -1);
+        assert_eq!(delay(-60), -1);
+        assert_eq!(delay(-61), -2);
+        // Late: to the nearest minute, as before.
+        assert_eq!(delay(29), 0);
+        assert_eq!(delay(30), 1);
+        assert_eq!(delay(241), 4);
     }
 
     #[test]

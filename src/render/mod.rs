@@ -912,8 +912,7 @@ fn departure_row(
                 ..bold(SMALL)
             },
         )
-    } else if let Some(predicted) = row.predicted_at {
-        let delay = ((predicted - row.planned_at).num_seconds() as f64 / 60.0).round() as i64;
+    } else if let Some(delay) = row.delay_minutes() {
         // Early departures are as important as late ones: leave sooner or
         // miss them. A real minus sign, as wide as the plus.
         if delay == 0 {

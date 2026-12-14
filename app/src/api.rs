@@ -10,7 +10,51 @@ use js_sys::{Reflect, Uint8Array};
 use serde_json::Value;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{AbortSignal, Request, RequestInit, Response};
+use web_sys::{AbortSignal, Headers, Request, RequestInit, Response};
+
+const CLIENT_KEY: &str = "ding-client-id";
+
+thread_local! {
+    static CLIENT_ID: String = client_id();
+}
+
+/// This browser's random, anonymous ID: made once, kept in local storage,
+/// and sent with every request so the relay can count distinct users. It
+/// says nothing about the person.
+fn client_id() -> String {
+    let storage = window().local_storage().ok().flatten();
+    if let Some(id) = storage
+        .as_ref()
+        .and_then(|storage| storage.get_item(CLIENT_KEY).ok().flatten())
+        .filter(|id| valid_client_id(id))
+    {
+        return id;
+    }
+    let id = random_id();
+    if let Some(storage) = storage {
+        let _ = storage.set_item(CLIENT_KEY, &id);
+    }
+    id
+}
+
+/// 32 hex digits from `crypto.getRandomValues`, or `Math.random` without it.
+fn random_id() -> String {
+    let mut bytes = [0u8; 16];
+    let filled = Reflect::get(&window(), &"crypto".into())
+        .ok()
+        .and_then(|crypto| crypto.dyn_into::<web_sys::Crypto>().ok())
+        .is_some_and(|crypto| crypto.get_random_values_with_u8_array(&mut bytes).is_ok());
+    if !filled {
+        for byte in &mut bytes {
+            *byte = (js_sys::Math::random() * 256.0) as u8;
+        }
+    }
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn valid_client_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
 
 /// A JSON answer and what came with it.
 pub struct Answer {
@@ -50,6 +94,10 @@ pub async fn get_with_signal(url: &str, signal: Option<&AbortSignal>) -> Result<
     let init = RequestInit::new();
     init.set_signal(signal);
     init.set_method("GET");
+    if let Ok(headers) = Headers::new() {
+        let _ = CLIENT_ID.with(|id| headers.set("x-client-id", id));
+        init.set_headers(&headers);
+    }
     let request =
         Request::new_with_str_and_init(url, &init).map_err(|_| failure("invalid request"))?;
     let response = JsFuture::from(window().fetch_with_request(&request))

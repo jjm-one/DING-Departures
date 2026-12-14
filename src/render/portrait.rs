@@ -268,8 +268,7 @@ fn departure(
                 ..bold(CAPTION)
             },
         )
-    } else if let Some(predicted) = row.predicted_at {
-        let delay = ((predicted - row.planned_at).num_seconds() as f64 / 60.0).round() as i64;
+    } else if let Some(delay) = row.delay_minutes() {
         if delay == 0 {
             (text("pünktlich", "on time").to_owned(), regular(CAPTION))
         } else {

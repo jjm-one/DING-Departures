@@ -65,6 +65,22 @@ Neither waits past the moment the next departure comes within 20 minutes, and ne
 
 The relay allows four upstream requests at once, with a burst allowance of 90 and a refill rate of 90 per minute. It accepts both forms of `Retry-After` and caps the wait at one hour. Each client has a burst allowance of 30 API requests and a refill rate of one per second. The app polls according to the tiers above and backs off after failures.
 
+## Usage and logs
+
+Each browser makes a random ID once, keeps it in local storage, and sends it as `X-Client-Id` with every API request. The relay keeps only a salted hash of it, never the ID or an IP address, and forgets a hash after 31 days. It counts distinct users over the last hour, day, week, and 30 days.
+
+| File in `PUBLIC_WEB_DATA` | Content                                                                                                   |
+| ------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `access.log`              | One line per API request: time, status, path, duration, cache outcome (`hit`, `fetched`, `stale`), client hash. |
+| `metrics.log`             | One JSON line per summary period, also printed to the service log as `metrics {…}`.                       |
+| `usage.json`              | The salt and the client hashes with their last visit, saved with each summary.                            |
+
+Both logs rotate at 5 MiB and keep five older files, so each stays below 30 MiB. A summary holds the requests by endpoint and status, cache hits, distinct users, requests per user (maximum, mean, median), DING and SWU requests with failures and mean response times, and the distinct users per hour, day, week, and month.
+
+The diagnostics page shows the distinct-user counts and the last summary's totals. These are aggregates only. API answers carry `X-Cache` with the cache outcome.
+
+Read the logs with `docker compose logs public-web | grep metrics`, or copy a file out with `docker compose cp public-web:/data/access.log .`.
+
 ## Deploy the public app
 
 Set `COMPOSE_PROFILES=public` in `.env` and run `docker compose up -d`. Use HTTPS through a reverse proxy for installation and offline use. Browsers also support these features on localhost.
@@ -75,6 +91,8 @@ Set `COMPOSE_PROFILES=public` in `.env` and run `docker compose up -d`. Use HTTP
 | `PUBLIC_WEB_PROXY`           | `direct`         | `direct` uses the peer IP. `cloudflare` uses `CF-Connecting-IP`. `forwarded` uses the last `X-Forwarded-For` entry. |
 | `PUBLIC_WEB_TRUSTED_PROXIES` | Empty            | Comma-separated literal IP addresses of the immediate proxy peers. Required in proxy modes.                         |
 | `PUBLIC_WEB_SWU_BASE`        | Empty            | Empty uses SWU's public API. `off` turns SWU live times off.                                                        |
+| `PUBLIC_WEB_METRICS_SECONDS` | `900`            | Seconds between usage summaries in the log, from 10 to 86400.                                                       |
+| `PUBLIC_WEB_DATA`            | `/data`          | Directory for the usage logs and client counts. `off`, or a directory that cannot be written, keeps them in memory. |
 
 For a native run outside Compose, set `PUBLIC_WEB_LISTEN` to the listening address and `PUBLIC_WEB_ROOT` to the directory containing the [built app](development.md#build-the-public-app). The defaults are `127.0.0.1:8090` and `/app`.
 

@@ -254,6 +254,10 @@ struct Counters {
     stale_answers: u64,
     upstream_requests: u64,
     upstream_failures: u64,
+    ding_requests: u64,
+    ding_failures: u64,
+    swu_requests: u64,
+    swu_failures: u64,
     last_upstream_ms: Option<u64>,
     last_upstream_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
@@ -286,6 +290,8 @@ struct Server {
     swu_backoff_until: Mutex<Option<Instant>>,
     slots: Arc<Semaphore>,
     counters: Mutex<Counters>,
+    /// Distinct clients, access log, and metrics.
+    usage: Mutex<ding_departures::usage::Usage>,
     started_at: DateTime<Utc>,
     started: Instant,
 }
@@ -502,8 +508,54 @@ async fn api_limit(
     next.run(request).await
 }
 
+/// Where an answer came from, sent as `X-Cache` and kept in the access log.
+#[derive(Clone, Copy, PartialEq)]
+enum Outcome {
+    Hit,
+    Fetched,
+    Stale,
+}
+
+/// Writes each API request to the access log and the usage metrics.
+async fn access(State(server): State<Arc<Server>>, request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    // The full path: nested routers see it without their prefix.
+    let uri = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| request.uri().clone(), |original| original.0.clone());
+    let path = uri
+        .path_and_query()
+        .map_or_else(|| uri.path().to_owned(), |path| path.as_str().to_owned());
+    // Long or odd paths are cut, so the log stays one short line each.
+    let path: String = path.chars().filter(|c| !c.is_control()).take(200).collect();
+    let client = request
+        .headers()
+        .get("x-client-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let response = next.run(request).await;
+    let cache = response
+        .headers()
+        .get("x-cache")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    lock(&server.usage).request(
+        &ding_departures::usage::Request {
+            path: &path,
+            status: response.status().as_u16(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cache,
+            client: client.as_deref(),
+        },
+        Utc::now(),
+    );
+    response
+}
+
 /// `refresh` tells the app how many seconds to wait before asking again.
-fn json_answer(answer: &Answer, headers: &HeaderMap, stale: bool, refresh: u64) -> Response {
+fn json_answer(answer: &Answer, headers: &HeaderMap, outcome: Outcome, refresh: u64) -> Response {
+    let stale = outcome == Outcome::Stale;
     let (encoding, bytes) = body(&answer.plain, Some(&answer.gzip), headers);
     let mut response = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
     let headers = response.headers_mut();
@@ -519,6 +571,14 @@ fn json_answer(answer: &Answer, headers: &HeaderMap, stale: bool, refresh: u64) 
         headers.insert("x-stale", HeaderValue::from_static("1"));
     }
     headers.insert("x-refresh-after", HeaderValue::from(refresh.max(1)));
+    headers.insert(
+        "x-cache",
+        HeaderValue::from_static(match outcome {
+            Outcome::Hit => "hit",
+            Outcome::Fetched => "fetched",
+            Outcome::Stale => "stale",
+        }),
+    );
     response
 }
 
@@ -678,12 +738,23 @@ impl Server {
     async fn ask(&self, endpoint: Endpoint, url: &str, query: &[(&str, &str)]) -> Upstream {
         let started = Instant::now();
         let result = self.fetch(endpoint.source(), url, query, feed::LIMIT).await;
+        let elapsed = started.elapsed().as_millis() as u64;
         {
             let mut counters = lock(&self.counters);
+            let counters = &mut *counters;
             counters.upstream_requests += 1;
-            counters.last_upstream_ms = Some(started.elapsed().as_millis() as u64);
+            let (requests, failures) = match endpoint {
+                Endpoint::Swu => (&mut counters.swu_requests, &mut counters.swu_failures),
+                _ => (&mut counters.ding_requests, &mut counters.ding_failures),
+            };
+            *requests += 1;
+            if result.is_err() {
+                *failures += 1;
+            }
+            counters.last_upstream_ms = Some(elapsed);
             counters.last_upstream_at = Some(Utc::now());
         }
+        lock(&self.usage).upstream(endpoint.source(), result.is_ok(), elapsed);
         match result {
             Ok(plain) => {
                 let fetched_at = Utc::now();
@@ -821,7 +892,7 @@ async fn departures(
     };
     if let Some(answer) = cached.as_ref().filter(|answer| answer.fresh()) {
         lock(&server.counters).cache_hits += 1;
-        return json_answer(answer, &headers, false, answer.refresh_after());
+        return json_answer(answer, &headers, Outcome::Hit, answer.refresh_after());
     }
     // Without a fresh answer: the last one in this language, or else the
     // stop's answer in the other language, until DING may be asked again.
@@ -832,7 +903,7 @@ async fn departures(
     {
         Some(answer) => {
             lock(&server.counters).stale_answers += 1;
-            json_answer(answer, &headers, true, retry)
+            json_answer(answer, &headers, Outcome::Stale, retry)
         }
         None => failure(StatusCode::SERVICE_UNAVAILABLE, message, Some(retry)),
     };
@@ -844,7 +915,9 @@ async fn departures(
         )
         .await
     {
-        Upstream::Answer(answer) => json_answer(&answer, &headers, false, answer.refresh_after()),
+        Upstream::Answer(answer) => {
+            json_answer(&answer, &headers, Outcome::Fetched, answer.refresh_after())
+        }
         Upstream::Busy(retry) => stale(&server, retry, "DING is busy; try again shortly"),
         Upstream::Throttled(retry) => {
             stale(&server, retry, "Stop was just asked for; try again shortly")
@@ -873,7 +946,7 @@ async fn swu(
     let cached = lock(&server.swu).entries.get(&stop).cloned();
     if let Some(answer) = cached.as_ref().filter(|answer| answer.fresh()) {
         lock(&server.counters).cache_hits += 1;
-        return json_answer(answer, &headers, false, answer.refresh_after());
+        return json_answer(answer, &headers, Outcome::Hit, answer.refresh_after());
     }
     let stale = |server: &Server, retry: u64, message: &str| match cached
         .as_ref()
@@ -881,7 +954,7 @@ async fn swu(
     {
         Some(answer) => {
             lock(&server.counters).stale_answers += 1;
-            json_answer(answer, &headers, true, retry)
+            json_answer(answer, &headers, Outcome::Stale, retry)
         }
         None => failure(StatusCode::SERVICE_UNAVAILABLE, message, Some(retry)),
     };
@@ -895,7 +968,9 @@ async fn swu(
         )
         .await
     {
-        Upstream::Answer(answer) => json_answer(&answer, &headers, false, answer.refresh_after()),
+        Upstream::Answer(answer) => {
+            json_answer(&answer, &headers, Outcome::Fetched, answer.refresh_after())
+        }
         Upstream::Busy(retry) => stale(&server, retry, "SWU is busy; try again shortly"),
         Upstream::Throttled(retry) => {
             stale(&server, retry, "Stop was just asked for; try again shortly")
@@ -969,13 +1044,15 @@ async fn stops(
         .cloned()
     {
         lock(&server.counters).cache_hits += 1;
-        return json_answer(&answer, &headers, false, answer.refresh_after());
+        return json_answer(&answer, &headers, Outcome::Hit, answer.refresh_after());
     }
     match server
         .relay(Endpoint::Stops, key, &feed::stops_query(&name, language))
         .await
     {
-        Upstream::Answer(answer) => json_answer(&answer, &headers, false, answer.refresh_after()),
+        Upstream::Answer(answer) => {
+            json_answer(&answer, &headers, Outcome::Fetched, answer.refresh_after())
+        }
         Upstream::Busy(retry) | Upstream::Throttled(retry) => failure(
             StatusCode::SERVICE_UNAVAILABLE,
             "DING is busy; try again shortly",
@@ -983,6 +1060,32 @@ async fn stops(
         ),
         Upstream::Failed(message, retry) => failure(StatusCode::BAD_GATEWAY, &message, Some(retry)),
     }
+}
+
+/// Aggregates for the public diagnostics: counts only, no IDs or addresses.
+fn usage_summary(usage: &ding_departures::usage::Usage) -> serde_json::Value {
+    let distinct: serde_json::Map<_, _> = usage
+        .distinct(Utc::now())
+        .into_iter()
+        .map(|(span, count)| (span.to_owned(), count.into()))
+        .collect();
+    let last = usage.last.as_ref().map(|window| {
+        serde_json::json!({
+            "started_at": window.started_at,
+            "ended_at": window.ended_at,
+            "requests": window.requests,
+            "clients": window.clients,
+            "per_client": window.per_client,
+            "cache_hits": window.cache_hits,
+            "stale": window.stale,
+            "rate_limited": window.rate_limited,
+            "server_errors": window.server_errors,
+            "ding_requests": window.ding_requests,
+            "swu_requests": window.swu_requests,
+            "mean_ms": window.mean_ms,
+        })
+    });
+    serde_json::json!({ "distinct_clients": distinct, "last_window": last })
 }
 
 async fn status(State(server): State<Arc<Server>>) -> Response {
@@ -1010,6 +1113,7 @@ async fn status(State(server): State<Arc<Server>>) -> Response {
             "client_per_second": CLIENT_PER_SECOND,
         },
         "counters": counters,
+        "usage": usage_summary(&lock(&server.usage)),
     });
     ([(header::CACHE_CONTROL, "no-store")], axum::Json(body)).into_response()
 }
@@ -1143,6 +1247,24 @@ async fn main() -> Result<()> {
             format!("{base}/XML_STOPFINDER_REQUEST"),
         )
     };
+    // Usage data and logs: a writable directory, or memory only.
+    let data = env::var("PUBLIC_WEB_DATA").unwrap_or_else(|_| "/data".into());
+    let data =
+        (!data.trim().is_empty() && data.trim() != "off").then(|| PathBuf::from(data.trim()));
+    let usage = ding_departures::usage::Usage::open(data.as_deref(), Utc::now());
+    if usage.persistent() {
+        eprintln!(
+            "Usage log and client counts in {}",
+            data.as_deref().unwrap_or(Path::new("")).display()
+        );
+    } else {
+        eprintln!("Usage kept in memory only: no writable PUBLIC_WEB_DATA directory");
+    }
+    let metrics_every = env::var("PUBLIC_WEB_METRICS_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(900)
+        .clamp(10, 86_400);
     // SWU: its public address, another base for tests, or `off`.
     let swu_base = env::var("PUBLIC_WEB_SWU_BASE").unwrap_or_default();
     let swu_base = match swu_base.trim() {
@@ -1174,6 +1296,7 @@ async fn main() -> Result<()> {
         pending: Mutex::default(),
         asked: Mutex::default(),
         counters: Mutex::default(),
+        usage: Mutex::new(usage),
         started_at: Utc::now(),
         started: now,
     });
@@ -1188,12 +1311,22 @@ async fn main() -> Result<()> {
         }
     });
     tokio::spawn(refresh_swu_index(Arc::downgrade(&server)));
+    let weak = Arc::downgrade(&server);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(metrics_every)).await;
+            let Some(server) = weak.upgrade() else { break };
+            let line = lock(&server.usage).roll(Utc::now());
+            eprintln!("metrics {line}");
+        }
+    });
     let relay = Router::new()
         .route("/departures", get(departures))
         .route("/swu", get(swu))
         .route("/stops", get(stops))
         .route("/status", get(status))
-        .layer(middleware::from_fn_with_state(server.clone(), api_limit));
+        .layer(middleware::from_fn_with_state(server.clone(), api_limit))
+        .layer(middleware::from_fn_with_state(server.clone(), access));
     let api = relay
         .clone()
         .route("/health", get(|| async { "ok" }))

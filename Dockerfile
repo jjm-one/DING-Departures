@@ -11,8 +11,8 @@ COPY assets/ assets/
 COPY scripts/collect-licenses.sh scripts/collect-licenses.sh
 ARG SERVICE
 RUN cargo build --locked --release --no-default-features --features "${SERVICE}" --bin "${SERVICE}" \
-    && mkdir -p /out /data/board /panel \
-    && touch /data/board/.volume \
+    && mkdir -p /out /data/board /data/public /panel \
+    && touch /data/board/.volume /data/public/.volume \
     && chown -R 65532:65532 /data \
     && cp "target/release/${SERVICE}" /out/service \
     && sh scripts/collect-licenses.sh "${SERVICE}" /out/rust-dependencies.txt
@@ -74,7 +74,9 @@ COPY --from=app /out/app /app
 COPY --from=app /out/app-dependencies.txt /licenses/app-rust-dependencies.txt
 COPY assets/fonts/OFL.txt /licenses/Inter-OFL.txt
 COPY licenses/Material-Symbols-LICENSE.txt /licenses/
-ENV PUBLIC_WEB_LISTEN=0.0.0.0:8090 PUBLIC_WEB_ROOT=/app
+# Usage logs and client counts; a named volume takes this owner.
+COPY --from=build --chown=65532:65532 /data/public/ /data/
+ENV PUBLIC_WEB_LISTEN=0.0.0.0:8090 PUBLIC_WEB_ROOT=/app PUBLIC_WEB_DATA=/data
 EXPOSE 8090
 USER 65532:65532
 # Healthy while the server answers its own /health endpoint.

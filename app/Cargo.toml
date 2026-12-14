@@ -27,6 +27,7 @@ features = [
   "AbortController",
   "AbortSignal",
   "CanvasRenderingContext2d",
+  "Crypto",
   "CssStyleDeclaration",
   "Document",
   "DomRect",
