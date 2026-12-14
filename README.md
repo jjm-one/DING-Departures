@@ -26,6 +26,8 @@ Open the [local board](http://127.0.0.1:8080), [panel simulation](http://127.0.0
 
 The local board and panel share a collector and can fall back to a cached timetable.
 
+Departures come from DING. For services run by SWU Verkehr in Ulm and Neu-Ulm, live times from SWU's open [mobility API](https://api.swu.de/mobility/) (CC0) replace DING's predictions, to the second and including early running.
+
 ## Documentation
 
 | Guide                                  | Contents                                                                 |

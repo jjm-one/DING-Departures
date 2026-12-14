@@ -488,7 +488,7 @@ fn pause_notices() {
 /// Requests a stop through the relay and builds the board and unfiltered service
 /// catalog. The response is applied using the stop preferences at completion.
 fn fetch_departures(id: String) {
-    let Some(language) = with(|app| {
+    let Some((language, ask_swu)) = with(|app| {
         app.settings.stop(&id)?;
         let state = app.stops.entry(id.clone()).or_default();
         let now = Utc::now();
@@ -496,7 +496,9 @@ fn fetch_departures(id: String) {
             return None;
         }
         state.started(now);
-        Some(app.settings.language)
+        // SWU serves Ulm and Neu-Ulm; the relay answers 404 elsewhere.
+        let ask_swu = !state.no_swu && (id.starts_with("de:08421:") || id.starts_with("de:09775:"));
+        Some((app.settings.language, ask_swu))
     })
     .flatten() else {
         return;
@@ -512,6 +514,19 @@ fn fetch_departures(id: String) {
         ))
         .await;
         let elapsed = (now_ms() - started) as u64;
+        // SWU's times for its own services, only with a good DING answer.
+        let swu = if ask_swu && result.is_ok() {
+            Some(
+                api::get(&format!(
+                    "{}/swu?stop={}",
+                    ding_departures::API_V1,
+                    api::encode(&id)
+                ))
+                .await,
+            )
+        } else {
+            None
+        };
         let now = Utc::now();
         with(|app| {
             let walk_lead = app.settings.walk_lead();
@@ -524,11 +539,24 @@ fn fetch_departures(id: String) {
                 state.pull.attempted_at = None;
                 return;
             }
+            match swu {
+                // Older SWU times are not laid over current DING times.
+                Some(Ok(answer)) if !answer.stale => {
+                    state.swu = feed::swu::passages(&answer.json, &id);
+                }
+                Some(Err(failure)) if failure.status == Some(404) => {
+                    state.no_swu = true;
+                    state.swu.clear();
+                }
+                Some(_) => state.swu.clear(),
+                None => {}
+            }
             match result {
                 Ok(answer) => {
                     let fetched_at = answer.fetched_at.unwrap_or(now);
                     match data::board(stop, walk_lead, &answer.json, fetched_at, now) {
-                        Ok(board) => {
+                        Ok(mut board) => {
+                            state.sharpen(&mut board);
                             state.services = Some(feed::service_catalog(&answer.json));
                             state.last_payload =
                                 (answer.bytes <= 256 * 1024).then_some(answer.json);
@@ -714,6 +742,7 @@ fn edit_services(
                     data::board(stop, walk_lead, payload, fetched_at, Utc::now()).ok()
                 })
                 .map(|mut board| {
+                    state.sharpen(&mut board);
                     board.pull = state.pull.clone();
                     board
                 });

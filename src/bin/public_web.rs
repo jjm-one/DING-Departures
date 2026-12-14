@@ -127,6 +127,8 @@ fn departures_ttl(next: Option<chrono::TimeDelta>) -> Duration {
 enum Endpoint {
     Departures,
     Stops,
+    /// SWU's live departures for one stop.
+    Swu,
 }
 
 impl Endpoint {
@@ -142,6 +144,22 @@ impl Endpoint {
                 (fresh, fresh + DEPARTURES_GRACE)
             }
             Self::Stops => (STOPS_FRESH, STOPS_FRESH),
+            Self::Swu => {
+                let next = serde_json::from_slice::<serde_json::Value>(plain)
+                    .ok()
+                    .and_then(|payload| feed::swu::next_departure(&payload, now))
+                    .map(|at| at - now);
+                let fresh = departures_ttl(next);
+                (fresh, fresh + DEPARTURES_GRACE)
+            }
+        }
+    }
+
+    /// Who answers this endpoint, for messages.
+    fn source(self) -> &'static str {
+        match self {
+            Self::Departures | Self::Stops => "DING",
+            Self::Swu => "SWU",
         }
     }
 }
@@ -247,15 +265,25 @@ struct Server {
     client: reqwest::Client,
     departures_url: String,
     stops_url: String,
+    /// SWU's departures address; `None` with SWU turned off.
+    swu_url: Option<String>,
+    /// SWU's stop list address.
+    swu_stops_url: Option<String>,
+    /// SWU stop numbers by DING stop ID; empty until read.
+    swu_index: Mutex<std::collections::BTreeMap<String, u32>>,
     proxy: Proxy,
     departures: Mutex<Cache>,
     stops: Mutex<Cache>,
+    swu: Mutex<Cache>,
     pending: Mutex<Pending>,
     /// When DING was last asked for each stop.
     asked: Mutex<HashMap<String, Instant>>,
     clients: Mutex<HashMap<IpAddr, Bucket>>,
     upstream: Mutex<Bucket>,
     backoff_until: Mutex<Option<Instant>>,
+    /// SWU's own budget and wait, apart from DING's.
+    swu_upstream: Mutex<Bucket>,
+    swu_backoff_until: Mutex<Option<Instant>>,
     slots: Arc<Semaphore>,
     counters: Mutex<Counters>,
     started_at: DateTime<Utc>,
@@ -531,6 +559,14 @@ impl Server {
         match endpoint {
             Endpoint::Departures => &self.departures,
             Endpoint::Stops => &self.stops,
+            Endpoint::Swu => &self.swu,
+        }
+    }
+
+    fn backoff(&self, endpoint: Endpoint) -> &Mutex<Option<Instant>> {
+        match endpoint {
+            Endpoint::Swu => &self.swu_backoff_until,
+            _ => &self.backoff_until,
         }
     }
 
@@ -550,17 +586,23 @@ impl Server {
             return Ok(receiver.clone());
         }
         let now = Instant::now();
-        if let Some(until) = *lock(&self.backoff_until)
+        if let Some(until) = *lock(self.backoff(endpoint))
             && until > now
         {
             return Err(Upstream::Busy((until - now).as_secs() + 1));
         }
-        // Departure keys are `<lang>:<stop>`; the floor is per stop.
-        let stop = (endpoint == Endpoint::Departures).then(|| {
-            key.1
-                .split_once(':')
-                .map_or(key.1.as_str(), |(_, stop)| stop)
-        });
+        // Departure keys are `<lang>:<stop>`; the floor is per stop and
+        // source. SWU keys are the stop.
+        let stop = match endpoint {
+            Endpoint::Departures => Some(
+                key.1
+                    .split_once(':')
+                    .map_or(key.1.clone(), |(_, stop)| stop.to_owned()),
+            ),
+            Endpoint::Swu => Some(format!("swu {}", key.1)),
+            Endpoint::Stops => None,
+        };
+        let stop = stop.as_deref();
         if let Some(stop) = stop
             && let Some(last) = lock(&self.asked).get(stop)
             && let Some(left) = STOP_FLOOR.checked_sub(now.saturating_duration_since(*last))
@@ -574,7 +616,11 @@ impl Server {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Upstream::Busy(1))?;
-        if !lock(&self.upstream).take(UPSTREAM_PER_MINUTE, UPSTREAM_PER_MINUTE / 60.0, now) {
+        let budget = match endpoint {
+            Endpoint::Swu => &self.swu_upstream,
+            _ => &self.upstream,
+        };
+        if !lock(budget).take(UPSTREAM_PER_MINUTE, UPSTREAM_PER_MINUTE / 60.0, now) {
             return Err(Upstream::Busy(2));
         }
         if let Some(stop) = stop {
@@ -593,8 +639,9 @@ impl Server {
         pending.insert(key.clone(), receiver.clone());
         tokio::spawn(async move {
             let url = match endpoint {
-                Endpoint::Departures => &server.departures_url,
-                Endpoint::Stops => &server.stops_url,
+                Endpoint::Departures => server.departures_url.as_str(),
+                Endpoint::Stops => server.stops_url.as_str(),
+                Endpoint::Swu => server.swu_url.as_deref().unwrap_or_default(),
             };
             let query: Vec<_> = query
                 .iter()
@@ -630,7 +677,7 @@ impl Server {
     /// Measures an upstream attempt, encodes the answer, and records the relay backoff.
     async fn ask(&self, endpoint: Endpoint, url: &str, query: &[(&str, &str)]) -> Upstream {
         let started = Instant::now();
-        let result = self.fetch(url, query).await;
+        let result = self.fetch(endpoint.source(), url, query, feed::LIMIT).await;
         {
             let mut counters = lock(&self.counters);
             counters.upstream_requests += 1;
@@ -654,12 +701,15 @@ impl Server {
                 .await
                 {
                     Ok(answer) => Upstream::Answer(answer),
-                    Err(_) => Upstream::Failed("Could not encode DING response".into(), 30),
+                    Err(_) => Upstream::Failed(
+                        format!("Could not encode {} response", endpoint.source()),
+                        30,
+                    ),
                 }
             }
             Err((message, retry)) => {
                 let deadline = {
-                    let mut until = lock(&self.backoff_until);
+                    let mut until = lock(self.backoff(endpoint));
                     if let Some(retry) = retry {
                         *until = (*until).max(Some(Instant::now() + retry));
                     }
@@ -674,11 +724,13 @@ impl Server {
         }
     }
 
-    /// Reads a successful DING response within the shared feed-size limit.
+    /// Reads a successful JSON response from `source` within `limit` bytes.
     async fn fetch(
         &self,
+        source: &str,
         url: &str,
         query: &[(&str, &str)],
+        limit: u64,
     ) -> Result<Bytes, (String, Option<Duration>)> {
         let mut response = self
             .client
@@ -688,11 +740,11 @@ impl Server {
             .await
             .map_err(|error| {
                 let message = if error.is_timeout() {
-                    "DING request timed out"
+                    format!("{source} request timed out")
                 } else {
-                    "DING connection failed"
+                    format!("{source} connection failed")
                 };
-                (message.to_owned(), None)
+                (message, None)
             })?;
         let status = response.status();
         if !status.is_success() {
@@ -703,21 +755,21 @@ impl Server {
                 .and_then(|value| feed::retry_after(value, SystemTime::now()))
                 .map(|delay| delay.min(Duration::from_secs(3600)))
                 .or((status == StatusCode::TOO_MANY_REQUESTS).then_some(Duration::from_secs(60)));
-            return Err((format!("DING answered HTTP {}", status.as_u16()), retry));
+            return Err((format!("{source} answered HTTP {}", status.as_u16()), retry));
         }
         let mut body = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| ("DING answer broke off".to_owned(), None))?
+            .map_err(|_| (format!("{source} answer broke off"), None))?
         {
-            if (body.len() + chunk.len()) as u64 > feed::LIMIT {
-                return Err(("DING answer too large".to_owned(), None));
+            if (body.len() + chunk.len()) as u64 > limit {
+                return Err((format!("{source} answer too large"), None));
             }
             body.extend_from_slice(&chunk);
         }
         if serde_json::from_slice::<serde::de::IgnoredAny>(&body).is_err() {
-            return Err(("DING answered without JSON".to_owned(), None));
+            return Err((format!("{source} answered without JSON"), None));
         }
         Ok(body.into())
     }
@@ -798,6 +850,90 @@ async fn departures(
             stale(&server, retry, "Stop was just asked for; try again shortly")
         }
         Upstream::Failed(message, retry) => stale(&server, retry, &message),
+    }
+}
+
+/// SWU's live departures for a DING stop, for the app to lay over DING's
+/// times. 404 for stops SWU does not serve.
+async fn swu(
+    State(server): State<Arc<Server>>,
+    Query(query): Query<StopQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(stop) = query.stop.filter(|stop| valid_stop(stop)) else {
+        return failure(StatusCode::BAD_REQUEST, "Invalid stop", None);
+    };
+    let number = server.swu_url.as_ref().and_then(|_| {
+        let index = lock(&server.swu_index);
+        feed::swu::stop_number(&stop, Some(&index))
+    });
+    let Some(number) = number else {
+        return failure(StatusCode::NOT_FOUND, "No SWU data for this stop", None);
+    };
+    let cached = lock(&server.swu).entries.get(&stop).cloned();
+    if let Some(answer) = cached.as_ref().filter(|answer| answer.fresh()) {
+        lock(&server.counters).cache_hits += 1;
+        return json_answer(answer, &headers, false, answer.refresh_after());
+    }
+    let stale = |server: &Server, retry: u64, message: &str| match cached
+        .as_ref()
+        .filter(|answer| answer.kept())
+    {
+        Some(answer) => {
+            lock(&server.counters).stale_answers += 1;
+            json_answer(answer, &headers, true, retry)
+        }
+        None => failure(StatusCode::SERVICE_UNAVAILABLE, message, Some(retry)),
+    };
+    let number = number.to_string();
+    let limit = feed::swu::LIMIT.to_string();
+    match server
+        .relay(
+            Endpoint::Swu,
+            stop,
+            &[("StopNumber", &number), ("Limit", &limit)],
+        )
+        .await
+    {
+        Upstream::Answer(answer) => json_answer(&answer, &headers, false, answer.refresh_after()),
+        Upstream::Busy(retry) => stale(&server, retry, "SWU is busy; try again shortly"),
+        Upstream::Throttled(retry) => {
+            stale(&server, retry, "Stop was just asked for; try again shortly")
+        }
+        Upstream::Failed(message, retry) => stale(&server, retry, &message),
+    }
+}
+
+/// Reads SWU's stop list daily (hourly after a failure), so Neu-Ulm and
+/// other stops map to SWU's numbers. Until then the DING number is used.
+async fn refresh_swu_index(server: std::sync::Weak<Server>) {
+    loop {
+        let Some(strong) = server.upgrade() else {
+            break;
+        };
+        let Some(url) = strong.swu_stops_url.clone() else {
+            break;
+        };
+        let result = strong
+            .fetch("SWU", &url, &[], feed::swu::RESPONSE_LIMIT)
+            .await
+            .ok()
+            .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+            .map(|payload| feed::swu::stop_index(&payload))
+            .filter(|index| !index.is_empty());
+        let wait = match result {
+            Some(index) => {
+                eprintln!("SWU stop list: {} stops", index.len());
+                *lock(&strong.swu_index) = index;
+                24 * 3600
+            }
+            None => {
+                eprintln!("SWU stop list unavailable; using DING stop numbers");
+                3600
+            }
+        };
+        drop(strong);
+        tokio::time::sleep(Duration::from_secs(wait)).await;
     }
 }
 
@@ -1007,12 +1143,27 @@ async fn main() -> Result<()> {
             format!("{base}/XML_STOPFINDER_REQUEST"),
         )
     };
+    // SWU: its public address, another base for tests, or `off`.
+    let swu_base = env::var("PUBLIC_WEB_SWU_BASE").unwrap_or_default();
+    let swu_base = match swu_base.trim() {
+        "off" => None,
+        "" => Some(feed::swu::BASE_URL.to_owned()),
+        base => Some(base.trim_end_matches('/').to_owned()),
+    };
     let now = Instant::now();
     let server = Arc::new(Server {
         assets,
         client: client(departures_url.starts_with("https://"))?,
         departures_url,
         stops_url,
+        swu_url: swu_base
+            .as_ref()
+            .map(|base| format!("{base}{}", feed::swu::DEPARTURES_PATH)),
+        swu_stops_url: swu_base.map(|base| format!("{base}{}", feed::swu::STOPS_PATH)),
+        swu_index: Mutex::default(),
+        swu: Mutex::default(),
+        swu_upstream: Mutex::new(Bucket::full(UPSTREAM_PER_MINUTE, now)),
+        swu_backoff_until: Mutex::default(),
         proxy: proxy()?,
         departures: Mutex::default(),
         stops: Mutex::default(),
@@ -1033,10 +1184,13 @@ async fn main() -> Result<()> {
             let Some(server) = weak.upgrade() else { break };
             lock(&server.departures).prune();
             lock(&server.stops).prune();
+            lock(&server.swu).prune();
         }
     });
+    tokio::spawn(refresh_swu_index(Arc::downgrade(&server)));
     let relay = Router::new()
         .route("/departures", get(departures))
+        .route("/swu", get(swu))
         .route("/stops", get(stops))
         .route("/status", get(status))
         .layer(middleware::from_fn_with_state(server.clone(), api_limit));

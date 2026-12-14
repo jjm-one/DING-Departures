@@ -35,6 +35,17 @@ pub struct StopState {
     pub relayed_stale: bool,
     /// Not before this time, as the relay asked.
     pub retry_at: Option<Time>,
+    /// SWU's live times for this stop, from the last answer.
+    pub swu: Vec<ding_departures::feed::swu::Passage>,
+    /// SWU does not serve this stop: not asked again.
+    pub no_swu: bool,
+}
+
+impl StopState {
+    /// Lays SWU's live times over the board's DING departures.
+    pub fn sharpen(&self, board: &mut Board) {
+        ding_departures::feed::swu::merge(&mut board.departures, &self.swu);
+    }
 }
 
 /// Builds the board for `stop` from DING's departure monitor answer,

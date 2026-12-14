@@ -57,6 +57,7 @@ services:
     environment:
       PUBLIC_WEB_PROXY: ${PUBLIC_WEB_PROXY:-direct}
       PUBLIC_WEB_TRUSTED_PROXIES: ${PUBLIC_WEB_TRUSTED_PROXIES:-}
+      PUBLIC_WEB_SWU_BASE: ${PUBLIC_WEB_SWU_BASE:-}
 
   spi:
     <<: *hardening

@@ -36,10 +36,17 @@ The service worker caches the app shell and assets for offline use. Departure an
 | Endpoint                                     | Purpose                         | Cache                                                                                                         |
 | -------------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `/api/v1/departures?stop=<id>&lang=<de\|en>` | Departure monitor               | Shared per stop and language for 1–15 minutes, by the next departure (see below). Kept 10 minutes longer as stale fallback. |
+| `/api/v1/swu?stop=<id>`                      | SWU live departures             | Like departures: 1–15 minutes by the next departure, at most one SWU request per stop and minute. 404 for stops SWU does not serve. |
 | `/api/v1/stops?q=<name>&lang=<de\|en>`       | Stop search for 2–60 characters | Shared per query and language for one hour.                                                                   |
 | `/api/v1/status`                             | Server counters for diagnostics | Uncached.                                                                                                     |
 
 The [API versioning guide](api.md) describes the version header and compatibility rules.
+
+### SWU live times
+
+For stops in Ulm (`de:08421:…`) and Neu-Ulm (`de:09775:…`), the app also asks `/api/v1/swu` and lays SWU's actual departure times over DING's predictions. A row takes SWU's time when line, scheduled time, and platform match. Cancellations and other operators' services keep DING's data. Without SWU, the app shows DING's times.
+
+The relay reads SWU's stop list daily to map DING stop IDs to SWU stop numbers and has its own request budget and backoff for SWU. Set `PUBLIC_WEB_SWU_BASE=off` to turn SWU off.
 
 The relay forwards the chosen language to DING. It serves gzip when the client accepts it and shares upstream requests for matching concurrent queries. Each endpoint cache allows up to 512 entries and 16 MiB across plain and gzip copies.
 
@@ -67,6 +74,7 @@ Set `COMPOSE_PROFILES=public` in `.env` and run `docker compose up -d`. Use HTTP
 | `PUBLIC_WEB_PUBLISH`         | `127.0.0.1:8090` | Host address and port for the public app.                                                                           |
 | `PUBLIC_WEB_PROXY`           | `direct`         | `direct` uses the peer IP. `cloudflare` uses `CF-Connecting-IP`. `forwarded` uses the last `X-Forwarded-For` entry. |
 | `PUBLIC_WEB_TRUSTED_PROXIES` | Empty            | Comma-separated literal IP addresses of the immediate proxy peers. Required in proxy modes.                         |
+| `PUBLIC_WEB_SWU_BASE`        | Empty            | Empty uses SWU's public API. `off` turns SWU live times off.                                                        |
 
 For a native run outside Compose, set `PUBLIC_WEB_LISTEN` to the listening address and `PUBLIC_WEB_ROOT` to the directory containing the [built app](development.md#build-the-public-app). The defaults are `127.0.0.1:8090` and `/app`.
 

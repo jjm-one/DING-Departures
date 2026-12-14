@@ -87,6 +87,19 @@ fn answer(mut stream: TcpStream, departures: &AtomicUsize, searches: &AtomicUsiz
                 ),
             )
         }
+    } else if line.contains("/stop/passage/Departures") {
+        departures.fetch_add(1, Ordering::SeqCst);
+        (
+            "200 OK",
+            "",
+            r#"{"StopPassage":{"State":"ok","DepartureData":[{"StopPointCode":"de:08421:1350:1:C","PlatformName":"C","RouteName":"2","DepartureTimeScheduled":"2030-01-01T12:02:00+01:00","DepartureTimeActual":"2030-01-01T12:01:30+01:00"}]}}"#.to_owned(),
+        )
+    } else if line.contains("/stop/attributes/BaseData") {
+        (
+            "200 OK",
+            "",
+            r#"{"StopAttributes":{"StopData":[{"StopNumber":1350,"StopPoints":[{"StopPointCode":"de:08421:1350:1:C"}]},{"StopNumber":5011,"StopPoints":[{"StopPointCode":"de:09775:11011:1:1"}]}]}}"#.to_owned(),
+        )
     } else if line.contains("/XML_STOPFINDER_REQUEST") {
         searches.fetch_add(1, Ordering::SeqCst);
         (
@@ -142,6 +155,10 @@ impl Server {
             .env(
                 "PUBLIC_WEB_DING_BASE",
                 format!("http://127.0.0.1:{}/ding3", ding.port),
+            )
+            .env(
+                "PUBLIC_WEB_SWU_BASE",
+                format!("http://127.0.0.1:{}/mobility/v1", ding.port),
             )
             .spawn()
             .unwrap();
@@ -365,4 +382,27 @@ fn a_stop_is_asked_for_at_most_once_a_minute_in_any_language() {
     let (_, body) = server.get("/api/status", "");
     let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(status["counters"]["throttled"], 1);
+}
+
+#[test]
+fn swu_times_are_relayed_per_stop_and_cached() {
+    let ding = Ding::start();
+    let server = Server::start(&ding);
+    // The stop list loads in the background.
+    thread::sleep(Duration::from_millis(500));
+    let (head, body) = server.get("/api/v1/swu?stop=de%3A08421%3A1350", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("x-refresh-after: "), "{head}");
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["StopPassage"]["DepartureData"][0]["RouteName"], "2");
+    // Cached: the second request does not reach SWU.
+    let (head, _) = server.get("/api/v1/swu?stop=de%3A08421%3A1350", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert_eq!(ding.departures.load(Ordering::SeqCst), 1);
+    // Stops outside SWU's list: 404, without asking SWU.
+    let (head, _) = server.get("/api/v1/swu?stop=de%3A08425%3A1350", "");
+    assert!(head.starts_with("http/1.1 404"), "{head}");
+    let (head, _) = server.get("/api/v1/swu?stop=de%3A08421%3A9999", "");
+    assert!(head.starts_with("http/1.1 404"), "{head}");
+    assert_eq!(ding.departures.load(Ordering::SeqCst), 1);
 }

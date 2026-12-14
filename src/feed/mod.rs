@@ -18,7 +18,8 @@ use serde_json::Value;
 #[cfg(feature = "collector")]
 mod http;
 #[cfg(feature = "collector")]
-pub use http::{Failure, client, request};
+pub use http::{Failure, client, request, swu_departures, swu_stops};
+pub mod swu;
 
 /// DING's departure monitor.
 pub const DEPARTURES_URL: &str = "https://www.ding.eu/ding3/XML_DM_REQUEST";

@@ -110,6 +110,67 @@ fn save(
     storage::write_json(data_path, snapshot)
 }
 
+/// SWU's live times for its own services, laid over DING's departures.
+/// Optional: without SWU the boards show DING's times as before.
+#[derive(Default)]
+struct Swu {
+    /// SWU stop numbers by DING stop ID, and when to read the list again.
+    index: Option<(std::collections::BTreeMap<String, u32>, Instant)>,
+    /// No SWU requests before this, after a failure.
+    paused_until: Option<Instant>,
+}
+
+impl Swu {
+    const INDEX_AGE: Duration = Duration::from_secs(24 * 3600);
+    const INDEX_RETRY: Duration = Duration::from_secs(3600);
+    const PAUSE: Duration = Duration::from_secs(300);
+
+    fn sharpen(&mut self, client: &reqwest::blocking::Client, id: &str, rows: &mut [Departure]) {
+        if rows.is_empty()
+            || self
+                .paused_until
+                .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        if self
+            .index
+            .as_ref()
+            .is_none_or(|(_, next)| Instant::now() >= *next)
+        {
+            // A failed read keeps an empty list for an hour: the DING number
+            // is tried meanwhile.
+            let index = match feed::swu_stops(client) {
+                Ok(payload) => feed::swu::stop_index(&payload),
+                Err(error) => {
+                    eprintln!("SWU stop list: {error:#}");
+                    Default::default()
+                }
+            };
+            let next = Instant::now()
+                + if index.is_empty() {
+                    Self::INDEX_RETRY
+                } else {
+                    Self::INDEX_AGE
+                };
+            self.index = Some((index, next));
+        }
+        let Some(number) = feed::swu::stop_number(id, self.index.as_ref().map(|(index, _)| index))
+        else {
+            return;
+        };
+        match feed::swu_departures(client, number) {
+            Ok(payload) => {
+                feed::swu::merge(rows, &feed::swu::passages(&payload, id));
+            }
+            Err(error) => {
+                eprintln!("{id}: {error:#}; SWU paused for {}s", Self::PAUSE.as_secs());
+                self.paused_until = Some(Instant::now() + Self::PAUSE);
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
     if health::requested() {
         let snapshot = storage::snapshot(&path("BOARD_DATASET", storage::DATASET)).ok();
@@ -191,6 +252,7 @@ fn main() -> Result<()> {
     let mut status = TimetableStatus::default();
     let mut requests = RequestLog::default();
     let mut job = None::<mpsc::Receiver<Result<Cache>>>;
+    let mut swu = Swu::default();
     save(&data_path, &mut snapshot, &cache, &status)?;
     loop {
         let mut changed = false;
@@ -293,7 +355,8 @@ fn main() -> Result<()> {
             requests.record(now, result.is_ok());
             let interval;
             match result {
-                Ok(live) => {
+                Ok(mut live) => {
+                    swu.sharpen(&client, &station.id, &mut live.departures);
                     let scheduled;
                     let rows = if live.departures.is_empty() && schedule.is_some() {
                         scheduled = schedule

@@ -27,6 +27,8 @@ pub struct Answer {
 /// A failed request.
 pub struct Failure {
     pub message: String,
+    /// The HTTP status, if the relay answered.
+    pub status: Option<u16>,
     /// When the relay asked to try again.
     pub retry_at: Option<Time>,
 }
@@ -34,6 +36,7 @@ pub struct Failure {
 fn failure(message: impl Into<String>) -> Failure {
     Failure {
         message: message.into(),
+        status: None,
         retry_at: None,
     }
 }
@@ -67,7 +70,11 @@ pub async fn get_with_signal(url: &str, signal: Option<&AbortSignal>) -> Result<
         let retry_at = header("retry-after")
             .and_then(|value| value.trim().parse::<i64>().ok())
             .map(|seconds| Utc::now() + TimeDelta::seconds(seconds.clamp(1, 3600)));
-        return Err(Failure { message, retry_at });
+        return Err(Failure {
+            message,
+            status: Some(response.status()),
+            retry_at,
+        });
     }
     let json = serde_json::from_slice(&bytes).map_err(|_| failure("invalid JSON"))?;
     Ok(Answer {
