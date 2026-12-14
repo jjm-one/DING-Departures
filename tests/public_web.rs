@@ -133,12 +133,12 @@ impl Drop for Server {
 
 impl Server {
     fn start(ding: &Ding) -> Self {
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let root = std::env::temp_dir().join(format!("ding-public-{}-{port}", std::process::id()));
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ding-public-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
         fs::create_dir_all(root.join("icons")).unwrap();
         fs::write(
             root.join("index.html"),
@@ -149,8 +149,9 @@ impl Server {
         fs::write(root.join("app_bg.wasm"), [0u8, 97, 115, 109, 1, 0, 0, 0]).unwrap();
         fs::write(root.join("icons/icon-192.png"), [137u8, 80, 78, 71]).unwrap();
         fs::write(root.join("notes.unknown"), "skipped").unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_public-web"))
-            .env("PUBLIC_WEB_LISTEN", format!("127.0.0.1:{port}"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_public-web"));
+        command
+            .env("PUBLIC_WEB_LISTEN", "127.0.0.1:0")
             .env("PUBLIC_WEB_ROOT", &root)
             .env(
                 "PUBLIC_WEB_DING_BASE",
@@ -159,9 +160,8 @@ impl Server {
             .env(
                 "PUBLIC_WEB_SWU_BASE",
                 format!("http://127.0.0.1:{}/mobility/v1", ding.port),
-            )
-            .spawn()
-            .unwrap();
+            );
+        let (child, port) = spawn_on_free_port(command);
         let server = Self { child, port, root };
         for _ in 0..100 {
             if TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -405,4 +405,41 @@ fn swu_times_are_relayed_per_stop_and_cached() {
     let (head, _) = server.get("/api/v1/swu?stop=de%3A08421%3A9999", "");
     assert!(head.starts_with("http/1.1 404"), "{head}");
     assert_eq!(ding.departures.load(Ordering::SeqCst), 1);
+}
+
+/// Starts `command` on port 0 and reads the port it bound from its log
+/// line `… listening on ADDRESS:PORT …`, so parallel tests never share a
+/// port. The rest of the log is drained in the background.
+fn spawn_on_free_port(mut command: Command) -> (Child, u16) {
+    let mut child = command
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        use std::io::BufRead;
+        let mut sender = Some(sender);
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if let Some(port) = line
+                .split_once("listening on ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .and_then(|address| address.rsplit_once(':'))
+                .and_then(|(_, port)| port.parse::<u16>().ok())
+                && let Some(sender) = sender.take()
+            {
+                let _ = sender.send(port);
+            }
+        }
+    });
+    match receiver.recv_timeout(Duration::from_secs(10)) {
+        Ok(port) => (child, port),
+        Err(_) => {
+            let _ = child.kill();
+            panic!("server did not report its address");
+        }
+    }
 }

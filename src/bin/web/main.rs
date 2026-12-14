@@ -556,7 +556,11 @@ async fn main() -> Result<()> {
     let socket = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("cannot listen on {listen}"))?;
-    eprintln!("Web preview listening on {listen}");
+    // The bound address: with port 0 the system picks it.
+    eprintln!(
+        "Web preview listening on {}",
+        socket.local_addr().unwrap_or(listen)
+    );
     axum::serve(socket, app).await?;
     Ok(())
 }

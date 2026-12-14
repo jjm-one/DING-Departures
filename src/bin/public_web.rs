@@ -1209,7 +1209,8 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("cannot listen on {listen}"))?;
     eprintln!(
-        "Public web app listening on {listen} ({} files from {})",
+        "Public web app listening on {} ({} files from {})",
+        socket.local_addr().unwrap_or(listen),
         server.assets.len(),
         root.display()
     );

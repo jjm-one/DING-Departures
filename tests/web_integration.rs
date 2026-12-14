@@ -31,10 +31,12 @@ impl Server {
     }
 
     fn start_with(environment: &[(&str, &str)]) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let directory =
-            std::env::temp_dir().join(format!("ding-web-test-{}-{port}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "ding-web-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
         fs::create_dir(&directory).unwrap();
         let dataset = directory.join("dataset.json");
         let now = chrono::Utc::now();
@@ -59,17 +61,15 @@ impl Server {
             }]
         });
         fs::write(&dataset, serde_json::to_vec(&json).unwrap()).unwrap();
-        drop(listener);
-        let process = Command::new(env!("CARGO_BIN_EXE_web"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_web"));
+        command
             .env("BOARD_DATASET", dataset)
-            .env("WEB_LISTEN", format!("127.0.0.1:{port}"))
+            .env("WEB_LISTEN", "127.0.0.1:0")
             .env("EPD_STATUS", directory.join("status.json"))
             .env_remove("WEB_ALLOWED_HOSTS")
             .envs(environment.iter().copied())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stdout(Stdio::null());
+        let (process, port) = spawn_on_free_port(command);
         let server = Self {
             process,
             directory,
@@ -473,4 +473,41 @@ fn panel_simulation_plays_the_planned_refreshes() {
     assert_eq!(previous, runs);
     let (headers, _) = server.get("/panel/simulation.json?panel=nope", None, "");
     assert!(headers.starts_with("HTTP/1.1 400"), "{headers}");
+}
+
+/// Starts `command` on port 0 and reads the port it bound from its log
+/// line `… listening on ADDRESS:PORT …`, so parallel tests never share a
+/// port. The rest of the log is drained in the background.
+fn spawn_on_free_port(mut command: Command) -> (Child, u16) {
+    let mut child = command
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        use std::io::BufRead;
+        let mut sender = Some(sender);
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if let Some(port) = line
+                .split_once("listening on ")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .and_then(|address| address.rsplit_once(':'))
+                .and_then(|(_, port)| port.parse::<u16>().ok())
+                && let Some(sender) = sender.take()
+            {
+                let _ = sender.send(port);
+            }
+        }
+    });
+    match receiver.recv_timeout(Duration::from_secs(10)) {
+        Ok(port) => (child, port),
+        Err(_) => {
+            let _ = child.kill();
+            panic!("server did not report its address");
+        }
+    }
 }
