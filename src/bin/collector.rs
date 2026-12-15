@@ -92,6 +92,7 @@ fn offline(
         departures,
         notices: Vec::new(),
         pull,
+        live_missing: Vec::new(),
     }
 }
 
@@ -127,20 +128,14 @@ impl Swu {
     const PAUSE: Duration = Duration::from_secs(300);
 
     /// SWU's departures for DING stop `id`; none without SWU. Each answer
-    /// counts towards SWU's health in `sources`.
+    /// counts towards SWU's health in `sources`. The flag says the stop is
+    /// in SWU's network but SWU's live times are missing now.
     fn passages(
         &mut self,
         client: &reqwest::blocking::Client,
         id: &str,
         sources: &mut ding_departures::monitor::Sources,
-    ) -> Vec<feed::swu::Passage> {
-        if self
-            .paused_until
-            .is_some_and(|until| Instant::now() < until)
-            || sources.swu_pause(Utc::now()).is_some()
-        {
-            return Vec::new();
-        }
+    ) -> (Vec<feed::swu::Passage>, bool) {
         if self
             .index
             .as_ref()
@@ -163,23 +158,37 @@ impl Swu {
                 };
             self.index = Some((index, next));
         }
+        // Stops outside SWU's network rely on DING alone.
         let Some(number) = feed::swu::stop_number(id, self.index.as_ref().map(|(index, _)| index))
         else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
+        let down = |sources: &ding_departures::monitor::Sources| {
+            matches!(
+                sources.swu.state,
+                ding_departures::monitor::State::Down | ding_departures::monitor::State::NoLiveData
+            )
+        };
+        if self
+            .paused_until
+            .is_some_and(|until| Instant::now() < until)
+            || sources.swu_pause(Utc::now()).is_some()
+        {
+            return (Vec::new(), true);
+        }
         match feed::swu_departures(client, number) {
             Ok(payload) => {
                 let rows = payload["StopPassage"]["DepartureData"]
                     .as_array()
                     .map_or(0, Vec::len);
                 sources.swu_answer(rows, Utc::now());
-                feed::swu::passages(&payload, id)
+                (feed::swu::passages(&payload, id), down(sources))
             }
             Err(error) => {
                 sources.swu.failure(Utc::now(), &format!("{error:#}"));
                 eprintln!("{id}: {error:#}; SWU paused for {}s", Self::PAUSE.as_secs());
                 self.paused_until = Some(Instant::now() + Self::PAUSE);
-                Vec::new()
+                (Vec::new(), true)
             }
         }
     }
@@ -379,8 +388,8 @@ fn main() -> Result<()> {
             let interval;
             match result {
                 Ok(mut live) => {
-                    let passages = if live.departures.is_empty() {
-                        Vec::new()
+                    let (passages, swu_missing) = if live.departures.is_empty() {
+                        (Vec::new(), false)
                     } else {
                         swu.passages(&client, &station.id, &mut sources)
                     };
@@ -413,6 +422,11 @@ fn main() -> Result<()> {
                         departures: live.departures,
                         notices: live.notices,
                         pull,
+                        live_missing: if swu_missing {
+                            vec!["SWU".into()]
+                        } else {
+                            Vec::new()
+                        },
                     };
                     network_available = Instant::now() + Duration::from_secs(1);
                 }

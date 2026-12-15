@@ -14,8 +14,8 @@ use ding_departures::{
     config::{Language, Palette},
     model::{Snapshot, Time},
     render::{
-        self, Gait, HEIGHT, Layout, MAX_SCALE, Options, PORTRAIT_HEIGHTS, PORTRAIT_WIDTH, Rect,
-        RowBox, Urgency, WIDTH,
+        self, Gait, Layout, MAX_SCALE, Options, PORTRAIT_HEIGHTS, PORTRAIT_WIDTH, Rect, RowBox,
+        Urgency, WIDTH,
     },
 };
 use std::{
@@ -205,23 +205,17 @@ fn fit_into(width: f64, height: f64) -> Fit {
             height: layout as f32,
             css: (css.floor(), (css * layout / portrait_width).floor()),
         }
-    } else if height / width > HEIGHT as f64 / WIDTH as f64 {
-        // Taller than the panel: a taller board with more rows.
+    } else {
+        // The board takes the area's proportions within limits: taller
+        // with more rows, or shorter with fewer rows on wide screens.
         let layout = (WIDTH as f64 * height / width)
             .floor()
-            .clamp(HEIGHT as f64, LANDSCAPE_MAX);
+            .clamp(f64::from(render::MIN_HEIGHT), LANDSCAPE_MAX);
+        let css = width.min(height * WIDTH as f64 / layout);
         Fit {
             portrait: false,
             height: layout as f32,
-            css: (width.floor(), (width * layout / WIDTH as f64).floor()),
-        }
-    } else {
-        let ratio = HEIGHT as f64 / WIDTH as f64;
-        let css = width.min(height / ratio);
-        Fit {
-            portrait: false,
-            height: HEIGHT as f32,
-            css: (css.floor(), (css * ratio).floor()),
+            css: (css.floor(), (css * layout / WIDTH as f64).floor()),
         }
     }
 }
@@ -1048,7 +1042,14 @@ mod tests {
             assert!(!fit.portrait);
             assert!(fit.css.0 <= width && fit.css.1 <= height);
         }
-        assert_eq!(fit_into(1200.0, 700.0).height, HEIGHT as f32);
+        // A wide desktop window: the full area, with a shorter board.
+        let wide = fit_into(1200.0, 700.0);
+        assert_eq!((wide.height, wide.css.0), (466.0, 1200.0));
+        assert!(wide.css.1 >= 699.0);
+        // Wider than the shortest board: as large as the height allows.
+        let sideways = fit_into(740.0, 300.0);
+        assert_eq!(sideways.height, render::MIN_HEIGHT);
+        assert_eq!(sideways.css, (625.0, 300.0));
         let tall = fit_into(1000.0, 1300.0);
         assert_eq!(tall.height, 1040.0);
         assert_eq!(tall.css, (1000.0, 1300.0));

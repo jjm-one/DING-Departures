@@ -23,7 +23,7 @@ Tap a saved stop to open its settings. Enter a walking time and enable **Show �
 
 Use the notice buttons, arrow keys, or a swipe to change notice pages. Use the pause button or space bar to pause automatic paging. Notice pages advance every ten seconds while playback is active. The page counter stays fixed in place while the message text slides. A different notice heading cross-fades in place.
 
-The board uses a portrait layout on upright phones. On other screens it keeps the panel's 5:3 proportions or grows vertically to show more departures, up to 1600 layout pixels.
+The board uses a portrait layout on upright phones. On other screens it takes the area's proportions: taller with more rows (up to 1600 layout pixels high), or shorter with fewer rows on wide screens (down to 384 layout pixels high, 800 wide). The page is at most 1600 CSS pixels wide.
 
 ### Animations and offline use
 
@@ -48,9 +48,9 @@ The board scrolls to later departures: wheel, vertical swipe, or arrow up and do
 
 The relay tracks DING and SWU from every upstream answer. A source is down after three failed requests in a row and up again with the next good answer. SWU has no live data when every SWU stop answer has been empty for 10 minutes in service hours (05:00–01:00). The relay then answers `/api/v1/swu` with 503 and `Retry-After` for five minutes before it asks SWU again. Every `PUBLIC_WEB_PROBE_SECONDS`, it checks DING with a stop search when no request reached DING meanwhile, and it reads SWU's vehicle list for the diagnostics.
 
-API answers carry `x-source-ding` and, with SWU on, `x-source-swu`: the state (`unknown`, `up`, `no_live_data`, `down`) and `since=<RFC 3339 time>`. Above the board, the app shows **DING down since …**, and on stops in SWU's network **SWU without live times since …** or **SWU down since …**. The diagnostics page lists state, last good answer, availability over 24 hours, and the last outages of both sources.
+API answers carry `x-source-ding` and, with SWU on, `x-source-swu`: the state (`unknown`, `up`, `no_live_data`, `down`) and `since=<RFC 3339 time>`. Missing real-time data is shown quietly. On stops in SWU's network the board's live marker reads **Live · no SWU** while SWU is down, has no live data, or fails for the stop, and the footer notes **No SWU real-time information since …**. Stops outside SWU's network rely on DING alone and never show either. While DING is down, the footer notes **DING real-time information down since …** and the board shows the timetable. The diagnostics page lists state, last good answer, availability over 24 hours, and the last outages of both sources.
 
-The collector keeps the same record for the panel. The local diagnostics page shows it under **Data sources**; the panel shows DING outages as offline with the timetable.
+The collector keeps the same record for the panel. The local diagnostics page shows it under **Data sources**. The e-paper panel uses the same live marker and shows DING outages as offline with the timetable; the local pages carry the same footer note.
 
 The diagnostics page shows this browser's anonymous client ID, per stop whether SWU times are available and how many departures use them, and the relay's DING and SWU response times, last errors, requested pauses, and requests refused for too many requests.
 

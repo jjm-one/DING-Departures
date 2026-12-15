@@ -182,6 +182,66 @@ fn credits() -> String {
     )
 }
 
+/// A quiet footer note while DING is down or a stop misses SWU's real-time
+/// information; empty otherwise.
+fn source_note(snapshot: Option<&ding_departures::model::Snapshot>) -> String {
+    use ding_departures::monitor::State;
+    let Some(snapshot) = snapshot else {
+        return String::new();
+    };
+    let lang = snapshot.language;
+    let since = |since: Option<ding_departures::model::Time>| {
+        since.map_or(String::new(), |since| {
+            format!(
+                " {} {}",
+                lang.pick("seit", "since"),
+                since
+                    .with_timezone(&chrono_tz::Europe::Berlin)
+                    .format("%H:%M")
+            )
+        })
+    };
+    let sources = &snapshot.sources;
+    let mut notes = Vec::new();
+    if sources.ding.state == State::Down {
+        notes.push(format!(
+            "{}{}",
+            lang.pick(
+                "DING-Echtzeitinformation gestört",
+                "DING real-time information down"
+            ),
+            since(sources.ding.since)
+        ));
+    }
+    let services: std::collections::BTreeSet<&str> = snapshot
+        .boards
+        .iter()
+        .flat_map(|board| board.live_missing.iter().map(String::as_str))
+        .collect();
+    for service in services {
+        let at = (service == "SWU" && matches!(sources.swu.state, State::Down | State::NoLiveData))
+            .then_some(sources.swu.since)
+            .flatten();
+        notes.push(format!(
+            "{}{}",
+            match lang {
+                ding_departures::config::Language::De =>
+                    format!("Ohne {service}-Echtzeitinformation"),
+                ding_departures::config::Language::En =>
+                    format!("No {service} real-time information"),
+            },
+            since(at)
+        ));
+    }
+    if notes.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<span class=\"source-note\">{}</span>",
+        diagnostics::escape(&notes.join(" · "))
+    )
+}
+
 fn media(content: &'static str, bytes: impl Into<Body>) -> Response {
     ([(header::CONTENT_TYPE, content)], bytes.into()).into_response()
 }
@@ -210,9 +270,11 @@ async fn root(State(web): State<Arc<Web>>) -> Response {
     ] {
         page = page.replace(&format!("{{{{{key}}}}}"), lang.pick(de, en));
     }
+    let note = source_note(web.read().board.as_deref());
     media(
         "text/html; charset=utf-8",
-        page.replace("{{credits}}", &credits()),
+        page.replace("{{credits}}", &credits())
+            .replace("{{sources}}", &note),
     )
 }
 

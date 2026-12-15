@@ -463,31 +463,6 @@ a {
   height: 100dvh;
   padding: max(10px, env(safe-area-inset-top)) 0 max(10px, env(safe-area-inset-bottom));
 }
-/* DING down, SWU without live times: small chips above the board. */
-.source-status {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 6px;
-  flex: none;
-}
-.source-status:not(:empty) {
-  margin: -4px 0 8px;
-}
-.source-chip {
-  padding: 2px 10px;
-  border-radius: 999px;
-  font-size: 0.8125rem;
-  font-weight: 600;
-  color: var(--quiet);
-  background: var(--paper);
-  box-shadow: 0 0 0 1px var(--border);
-}
-.source-chip.error {
-  color: #fff;
-  background: #c62828;
-  box-shadow: none;
-}
 .board-page .bar {
   justify-content: space-between;
   min-height: 44px;
@@ -1003,6 +978,28 @@ td.bad {
   object-fit: contain;
 }
 
+/* DING down, SWU without real-time information: a quiet footer note. */
+.source-note {
+  margin: 0;
+  color: var(--quiet);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  text-align: center;
+}
+.source-note:empty {
+  display: none;
+}
+.source-note span + span::before {
+  content: " · ";
+}
+.app-footer > .source-note {
+  flex-basis: 100%;
+  text-align: left;
+}
+.board-page > .source-note {
+  flex: none;
+  margin-top: 6px;
+}
 .board-page > .credits {
   flex: none;
   margin-top: 6px;

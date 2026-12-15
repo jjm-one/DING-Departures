@@ -309,9 +309,11 @@ pub async fn page(State(web): State<Arc<Web>>) -> Response {
     ] {
         page = page.replace(&format!("{{{{{key}}}}}"), &value);
     }
+    let note = super::source_note(web.read().board.as_deref());
     media(
         "text/html; charset=utf-8",
-        page.replace("{{credits}}", &super::credits()),
+        page.replace("{{credits}}", &super::credits())
+            .replace("{{sources}}", &note),
     )
 }
 

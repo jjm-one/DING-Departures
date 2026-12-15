@@ -200,6 +200,7 @@ pub(crate) fn sample(now: Time, minutes: &[i64]) -> Snapshot {
             departures,
             notices: Vec::new(),
             pull: Default::default(),
+            live_missing: Vec::new(),
         }],
         requests: Default::default(),
         sources: Default::default(),
@@ -253,6 +254,7 @@ mod tests {
                 departures: vec![departure],
                 notices: Vec::new(),
                 pull: Default::default(),
+                live_missing: Vec::new(),
             }],
             requests: Default::default(),
             sources: Default::default(),
@@ -319,6 +321,7 @@ mod tests {
             departures: vec![row("1", 3), row("2", 5), cancelled, row("4", 10)],
             notices: Vec::new(),
             pull: Default::default(),
+            live_missing: Vec::new(),
         });
         let board = &snapshot.boards[0];
         let late = late_rows(board, now);

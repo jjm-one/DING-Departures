@@ -389,7 +389,7 @@ pub fn home(app: &App) -> Element {
             Some(settings.into()),
         ))
         .child(body)
-        .child(footer(language))
+        .child(footer(app))
         .into()
 }
 
@@ -419,9 +419,11 @@ fn credits() -> Element {
         .into()
 }
 
-fn footer(language: Language) -> Element {
+fn footer(app: &App) -> Element {
+    let language = app.settings.language;
     E::new("footer")
         .class("app-footer")
+        .child(source_note(app))
         .child(
             E::new("a")
                 .attr("href", "#/debug")
@@ -666,13 +668,6 @@ pub fn board(app: &App, id: &str) -> Element {
         .child(bar(language, &stop.title(), true, Some(fullscreen.into())))
         .child(
             E::new("div")
-                .class("source-status")
-                .attr("id", "source-status")
-                .attr("aria-live", "polite")
-                .children(source_status(app)),
-        )
-        .child(
-            E::new("div")
                 .class("board-frame")
                 .attr("id", "board-frame")
                 .child(
@@ -706,6 +701,7 @@ pub fn board(app: &App, id: &str) -> Element {
                 .attr("aria-live", "polite")
                 .child(board_text(app)),
         )
+        .child(source_note(app))
         .child(credits())
         .into()
 }
@@ -1403,7 +1399,7 @@ pub fn settings(app: &App) -> Element {
                         .into()
                 })),
         )
-        .child(footer(language))
+        .child(footer(app))
         .into()
 }
 
@@ -1480,47 +1476,73 @@ fn source_state_text(language: Language, state: &str) -> &'static str {
     }
 }
 
-/// Chips above the board when DING is down or SWU has no live data for a
-/// stop that could use it.
+/// A small note in the footer while DING is down or SWU's real-time
+/// information is missing for a stop in SWU's network shown on the page.
+/// Stops outside SWU's network rely on DING alone and never get one.
+fn source_note(app: &App) -> Element {
+    E::new("p")
+        .class("source-note")
+        .attr("id", "source-status")
+        .attr("aria-live", "polite")
+        .children(source_status(app))
+        .into()
+}
+
+/// The footer note's lines.
 pub fn source_status(app: &App) -> Vec<Element> {
     let language = app.settings.language;
     let sources = crate::api::sources();
-    let mut chips = Vec::new();
-    let chip = |class: &str, text: String| -> Element {
-        E::new("span")
-            .class(&format!("source-chip {class}"))
-            .text(&text)
-            .into()
-    };
     let since = |since: &Option<Time>| {
         since.map_or(String::new(), |since| {
             format!(" {} {}", t(language, "seit", "since"), clock(since))
         })
     };
-    if let Some((state, at)) = &sources.ding
-        && state == "down"
-    {
-        chips.push(chip(
-            "error",
-            format!("{}{}", t(language, "DING gestört", "DING down"), since(at)),
+    let mut notes = Vec::new();
+    if sources.ding_down() {
+        let at = sources.ding.as_ref().and_then(|(_, at)| *at);
+        notes.push(format!(
+            "{}{}",
+            t(
+                language,
+                "DING-Echtzeitinformation gestört",
+                "DING real-time information down"
+            ),
+            since(&at)
         ));
     }
-    let swu_stop = match &app.route {
-        Route::Board(id) => app.stops.get(id).is_some_and(|state| !state.no_swu),
+    let swu_down = sources.swu_down();
+    let swu_missing = match &app.route {
+        Route::Board(id) => app
+            .stops
+            .get(id)
+            .is_some_and(|state| state.swu_missing(swu_down)),
+        Route::Home => app.settings.stops.iter().any(|stop| {
+            app.stops
+                .get(&stop.id)
+                .is_some_and(|state| state.swu_missing(swu_down))
+        }),
         _ => false,
     };
-    if swu_stop
-        && let Some((state, at)) = &sources.swu
-        && matches!(state.as_str(), "down" | "no_live_data")
-    {
-        let text = if state == "down" {
-            t(language, "SWU gestört", "SWU down")
-        } else {
-            t(language, "SWU ohne Echtzeit", "SWU without live times")
-        };
-        chips.push(chip("quiet", format!("{text}{}", since(at))));
+    if swu_missing {
+        let at = sources
+            .swu
+            .as_ref()
+            .filter(|_| swu_down)
+            .and_then(|(_, at)| *at);
+        notes.push(format!(
+            "{}{}",
+            t(
+                language,
+                "Ohne SWU-Echtzeitinformation",
+                "No SWU real-time information"
+            ),
+            since(&at)
+        ));
     }
-    chips
+    notes
+        .into_iter()
+        .map(|note| E::new("span").text(&note).into())
+        .collect()
 }
 
 /// Whether SWU's times are available for a stop and how many rows use them.
@@ -2132,6 +2154,6 @@ pub fn debug(app: &App) -> Element {
                 .attr("id", "debug")
                 .children(debug_sections(app)),
         )
-        .child(footer(language))
+        .child(footer(app))
         .into()
 }

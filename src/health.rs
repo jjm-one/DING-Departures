@@ -321,6 +321,7 @@ mod tests {
                 departures: vec![],
                 notices: vec![],
                 pull: Pull::default(),
+                live_missing: Vec::new(),
             }],
             requests: RequestStats::default(),
             sources: Default::default(),

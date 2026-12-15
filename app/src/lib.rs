@@ -355,9 +355,6 @@ fn update() {
                 if let Some(table) = by_id("board-text") {
                     dom::replace(&table, [pages::board_text(app)]);
                 }
-                if let Some(status) = by_id("source-status") {
-                    dom::replace(&status, pages::source_status(app));
-                }
             }
             Route::Debug if elapsed > 5_000.0 => {
                 if let Some(content) = by_id("debug") {
@@ -366,6 +363,9 @@ fn update() {
                 app.last_page_ms = now_ms();
             }
             _ => {}
+        }
+        if let Some(status) = by_id("source-status") {
+            dom::replace(&status, pages::source_status(app));
         }
     });
 }
@@ -608,10 +608,12 @@ fn fetch_departures(id: String) {
             match swu {
                 // Older SWU times are not laid over current DING times.
                 Some(Ok(answer)) if !answer.stale => {
+                    state.swu_covered = true;
                     state.swu = feed::swu::passages(&answer.json, &id);
                     state.swu_error = None;
                 }
                 Some(Ok(_)) => {
+                    state.swu_covered = true;
                     state.swu.clear();
                     state.swu_error = Some("older SWU answer, not used".into());
                 }
@@ -621,6 +623,8 @@ fn fetch_departures(id: String) {
                     state.swu_error = None;
                 }
                 Some(Err(failure)) => {
+                    // The relay knew the stop but SWU failed or paused.
+                    state.swu_covered |= matches!(failure.status, Some(500..=599));
                     state.swu.clear();
                     state.swu_error = Some(failure.message);
                 }
@@ -631,7 +635,7 @@ fn fetch_departures(id: String) {
                     let fetched_at = answer.fetched_at.unwrap_or(now);
                     match data::board(stop, walk_lead, run, &answer.json, fetched_at, now) {
                         Ok(mut board) => {
-                            state.sharpen(&mut board, now);
+                            state.sharpen(&mut board, now, api::sources().swu_down());
                             state.services = Some(feed::service_catalog(&answer.json));
                             state.last_payload =
                                 (answer.bytes <= 256 * 1024).then_some(answer.json);
@@ -818,7 +822,7 @@ fn edit_services(
                     data::board(stop, walk_lead, run, payload, fetched_at, Utc::now()).ok()
                 })
                 .map(|mut board| {
-                    state.sharpen(&mut board, Utc::now());
+                    state.sharpen(&mut board, Utc::now(), api::sources().swu_down());
                     board.pull = state.pull.clone();
                     board
                 });

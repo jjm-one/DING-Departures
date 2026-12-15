@@ -125,6 +125,7 @@ mod tests {
             departures: rows,
             notices: Vec::new(),
             pull: Default::default(),
+            live_missing: Vec::new(),
         };
         // From 15 minutes before leaving: every minute; from 25: every 2:30.
         assert_eq!(pace(&board(None, vec![departure(14, false)]), now), 60);

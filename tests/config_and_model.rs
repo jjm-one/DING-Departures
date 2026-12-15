@@ -204,6 +204,7 @@ fn rotation_and_version_validation_use_versioned_snapshots() {
                 departures: vec![],
                 notices: vec![],
                 pull: Pull::default(),
+                live_missing: Vec::new(),
             })
             .collect(),
         requests: Default::default(),

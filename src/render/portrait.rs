@@ -98,9 +98,10 @@ fn header(
         .departures
         .iter()
         .any(|row| row.effective() > now && row.predicted_at.is_some());
+    let live_label = board.live_label(lang);
     let (icon, status, color) = match board.source {
         Source::Ding if stale => (Icon::Notice, text("Veraltet", "Stale"), ACCENT),
-        Source::Ding if live => (Icon::Signal, "Live", BLACK),
+        Source::Ding if live => (Icon::Signal, live_label.as_str(), BLACK),
         Source::Ding => (Icon::Schedule, text("Fahrplan", "Schedule"), BLACK),
         Source::Timetable => (Icon::Schedule, "Offline", ACCENT),
         Source::Unavailable => (Icon::Offline, "Offline", ACCENT),

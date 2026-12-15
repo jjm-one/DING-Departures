@@ -155,9 +155,27 @@ pub struct Board {
     pub notices: Vec<Notice>,
     /// DING request statistics.
     pub pull: Pull,
+    /// Real-time services that should cover the stop but have no live data
+    /// now, such as `SWU`. The live marker says so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_missing: Vec<String>,
 }
 
 impl Board {
+    /// The live marker: "Live", or "Live · ohne SWU" while a real-time
+    /// service of the stop has no live data.
+    pub fn live_label(&self, language: crate::config::Language) -> String {
+        if self.live_missing.is_empty() {
+            "Live".into()
+        } else {
+            format!(
+                "Live · {} {}",
+                language.pick("ohne", "no"),
+                self.live_missing.join(" / ")
+            )
+        }
+    }
+
     /// The board as shown at `now`. Once its data are stale, the last live
     /// predictions no longer count: every departure reads "as scheduled" and
     /// keeps its timetable time and place.
@@ -401,6 +419,7 @@ mod tests {
             departures: vec![row("late", 5, Some(12)), row("early", 10, Some(8))],
             notices: vec![],
             pull: Pull::default(),
+            live_missing: Vec::new(),
         };
         // Current data keep their predictions.
         assert!(matches!(board.as_shown(now), std::borrow::Cow::Borrowed(_)));
@@ -448,6 +467,7 @@ mod tests {
                 departures: vec![],
                 notices: vec![],
                 pull: Pull::default(),
+                live_missing: Vec::new(),
             }],
             requests: Default::default(),
             sources: Default::default(),

@@ -43,14 +43,29 @@ pub struct StopState {
     pub swu_error: Option<String>,
     /// Departures that took SWU's time on the last board.
     pub swu_matched: usize,
+    /// The relay knows this stop in SWU's network: it answered other than
+    /// "not SWU's".
+    pub swu_covered: bool,
 }
 
 impl StopState {
     /// Lays SWU's live times over the board's DING departures, then drops
     /// those gone by `now`. Every board from `board` goes through here.
-    pub fn sharpen(&mut self, board: &mut Board, now: Time) {
+    /// `swu_down`: the relay reports SWU down or without live data.
+    pub fn sharpen(&mut self, board: &mut Board, now: Time, swu_down: bool) {
         self.swu_matched =
             ding_departures::feed::swu::sharpen(&mut board.departures, &self.swu, now);
+        board.live_missing = if self.swu_missing(swu_down) {
+            vec!["SWU".into()]
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// A stop in SWU's network without SWU's live times now. Stops outside
+    /// it never miss them.
+    pub fn swu_missing(&self, swu_down: bool) -> bool {
+        self.swu_covered && !self.no_swu && (swu_down || self.swu_error.is_some())
     }
 }
 
@@ -109,6 +124,7 @@ pub fn board(
         departures: live.departures,
         notices: live.notices,
         pull: Pull::default(),
+        live_missing: Vec::new(),
     })
 }
 
@@ -274,6 +290,41 @@ mod tests {
     /// Monday 14 December 2026, 15:12:30 at Ehinger Tor: DING's answer and
     /// SWU's real answer from that afternoon.
     #[test]
+    fn only_stops_in_swus_network_miss_swu_live_times() {
+        let ding = serde_json::json!({
+            "dm": {"points": {"point": {"name": "Ehinger Tor", "ref": {"gid": "de:08421:1350"}}}},
+            "departureList": []
+        });
+        let now: Time = "2026-12-14T14:12:30Z".parse().unwrap();
+        let marked = |state: &mut StopState, swu_down| {
+            let mut board = board(&stop(), LEAD, RUN, &ding, now, now).unwrap();
+            state.sharpen(&mut board, now, swu_down);
+            board.live_missing
+        };
+        // Outside SWU's network, or not known yet: DING alone, no marker.
+        let mut outside = StopState {
+            no_swu: true,
+            ..StopState::default()
+        };
+        assert!(marked(&mut outside, true).is_empty());
+        assert!(marked(&mut StopState::default(), true).is_empty());
+        // In SWU's network: marked while SWU is down or the stop's request
+        // fails, not otherwise.
+        let mut inside = StopState {
+            swu_covered: true,
+            ..StopState::default()
+        };
+        assert!(marked(&mut inside, false).is_empty());
+        assert_eq!(marked(&mut inside, true), ["SWU"]);
+        inside.swu_error = Some("SWU has no live data at the moment".into());
+        assert_eq!(marked(&mut inside, false), ["SWU"]);
+        let mut board = board(&stop(), LEAD, RUN, &ding, now, now).unwrap();
+        inside.sharpen(&mut board, now, false);
+        assert_eq!(board.live_label(Language::De), "Live · ohne SWU");
+        assert_eq!(board.live_label(Language::En), "Live · no SWU");
+    }
+
+    #[test]
     fn swu_times_reach_the_board_and_revive_departures_ding_dropped() {
         let now: Time = "2026-12-14T14:12:30Z".parse().unwrap();
         let at = |hour: u32, minute: u32| serde_json::json!({"year": 2026, "month": 12, "day": 14, "hour": hour, "minute": minute});
@@ -303,7 +354,7 @@ mod tests {
         // Without SWU, DING's own view: lines 12 and 2 have gone.
         let mut plain = StopState::default();
         let mut alone = board(&stop(), LEAD, RUN, &ding, now, now).unwrap();
-        plain.sharpen(&mut alone, now);
+        plain.sharpen(&mut alone, now, false);
         let lines: Vec<_> = alone
             .departures
             .iter()
@@ -316,7 +367,7 @@ mod tests {
             ..StopState::default()
         };
         let mut board = board(&stop(), LEAD, RUN, &ding, now, now).unwrap();
-        state.sharpen(&mut board, now);
+        state.sharpen(&mut board, now, false);
         assert_eq!(state.swu_matched, 3);
         let shown: Vec<_> = board
             .departures

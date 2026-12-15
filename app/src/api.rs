@@ -27,6 +27,20 @@ pub struct Sources {
     pub swu: Option<(String, Option<Time>)>,
 }
 
+impl Sources {
+    /// SWU is down or has no live data.
+    pub fn swu_down(&self) -> bool {
+        self.swu
+            .as_ref()
+            .is_some_and(|(state, _)| matches!(state.as_str(), "down" | "no_live_data"))
+    }
+
+    /// DING is down.
+    pub fn ding_down(&self) -> bool {
+        self.ding.as_ref().is_some_and(|(state, _)| state == "down")
+    }
+}
+
 /// The sources' state from the latest answer.
 pub fn sources() -> Sources {
     SOURCES.with(|sources| sources.borrow().clone())
