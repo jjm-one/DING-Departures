@@ -169,6 +169,13 @@ pub fn next_departure(payload: &Value, now: Time) -> Option<Time> {
 
 /// Turns a DING response into departures and notices for `station`.
 pub fn parse(payload: &Value, station: &Station, now: Time) -> Result<Live> {
+    parse_from(payload, station, now, now)
+}
+
+/// Like `parse`, but keeps departures whose time is after `keep_after`
+/// rather than after `now`: SWU may still see a vehicle at the stop that
+/// DING has already sent on (see `swu::sharpen`).
+pub fn parse_from(payload: &Value, station: &Station, now: Time, keep_after: Time) -> Result<Live> {
     let point = &payload["dm"]["points"]["point"];
     ensure!(
         text(&point["ref"], "gid") == Some(station.id.as_str()),
@@ -226,7 +233,7 @@ pub fn parse(payload: &Value, station: &Station, now: Time) -> Result<Live> {
             } else {
                 None
             };
-            if predicted_at.unwrap_or(planned_at) <= now {
+            if predicted_at.unwrap_or(planned_at) <= keep_after {
                 continue;
             }
             live.lines.push(line.to_owned());

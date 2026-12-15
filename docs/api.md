@@ -19,7 +19,7 @@ Use the version in the URL to choose the request and response contract. Response
 | Local  | `/api/v1/panel/frame/<generation>/<index>`            | Run-length encoded panel frame for that timeline generation.          |
 | Both   | `/api/v1/health`                                      | Plain-text health probe.                                              |
 
-The relay forwards the upstream DING JSON body as received. Use the response header to identify the relay contract for those responses. The public status response's `version` is the software version. Its `api_version` identifies the API contract.
+The relay forwards the upstream DING JSON body as received. Use the response header to identify the relay contract for those responses. Relay API answers also carry `x-source-ding` and `x-source-swu` (`<state>; since=<RFC 3339>`), and the status response has a `sources` object with both sources' state, last good answer, availability, and outages. The public status response's `version` is the software version. Its `api_version` identifies the API contract.
 
 The unversioned endpoints remain aliases for the v1 handlers so that served pages and installed clients using those URLs can continue to connect. Add a separate route prefix for an incompatible revision, and keep each served version's URLs and response semantics stable.
 

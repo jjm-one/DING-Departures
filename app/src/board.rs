@@ -84,6 +84,8 @@ pub struct BoardView {
     dirty: bool,
     /// Each row's background, by departure.
     tints: HashMap<String, TintState>,
+    /// Departure rows scrolled past at the top.
+    row_offset: usize,
     pub timings: Timings,
 }
 
@@ -240,15 +242,45 @@ impl BoardView {
             frames_since: 0.0,
             dirty: true,
             tints: HashMap::new(),
+            row_offset: 0,
             timings: Timings::default(),
         }
     }
 
-    /// How many departure rows the board shows.
-    pub fn rows_shown(&self) -> usize {
-        self.shown
-            .as_ref()
-            .map_or(0, |shown| shown.layout.rows.len())
+    /// The furthest the board scrolls: the last departures fill its rows.
+    pub fn max_offset(&self) -> usize {
+        self.shown.as_ref().map_or(0, |shown| {
+            shown.layout.rows_total.saturating_sub(shown.layout.slots)
+        })
+    }
+
+    /// Scrolls by `rows` (down when positive) within the departures there
+    /// are; says whether the board moved.
+    pub fn scroll(&mut self, rows: isize) -> bool {
+        let next = self
+            .row_offset
+            .saturating_add_signed(rows)
+            .min(self.max_offset());
+        let moved = next != self.row_offset;
+        self.row_offset = next;
+        moved
+    }
+
+    /// Back to the next departures; says whether the board moved.
+    pub fn scroll_to_top(&mut self) -> bool {
+        std::mem::replace(&mut self.row_offset, 0) != 0
+    }
+
+    /// Departure rows scrolled past at the top.
+    pub fn row_offset(&self) -> usize {
+        self.row_offset
+    }
+
+    /// Rows a page scroll moves: all but one shown.
+    pub fn page_rows(&self) -> isize {
+        self.shown.as_ref().map_or(1, |shown| {
+            shown.layout.slots.saturating_sub(1).max(1) as isize
+        })
     }
 
     /// The notice page shown and the number of pages.
@@ -312,6 +344,9 @@ impl BoardView {
             )
                 .hash(&mut hash);
         }
+        // Departures leave the top, so a scrolled board stays in range.
+        self.row_offset = self.row_offset.min(self.max_offset());
+        self.row_offset.hash(&mut hash);
         let key = hash.finish();
         if self.shown.as_ref().is_some_and(|shown| shown.key == key) {
             return;
@@ -325,6 +360,7 @@ impl BoardView {
             page: Some(page),
             animated: motion,
             height: (!fit.portrait).then_some(fit.height),
+            row_offset: self.row_offset,
             ..Options::default()
         };
         let fallback = (language, Palette::Tricolor);

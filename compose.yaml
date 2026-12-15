@@ -59,6 +59,7 @@ services:
       PUBLIC_WEB_TRUSTED_PROXIES: ${PUBLIC_WEB_TRUSTED_PROXIES:-}
       PUBLIC_WEB_SWU_BASE: ${PUBLIC_WEB_SWU_BASE:-}
       PUBLIC_WEB_METRICS_SECONDS: ${PUBLIC_WEB_METRICS_SECONDS:-900}
+      PUBLIC_WEB_PROBE_SECONDS: ${PUBLIC_WEB_PROBE_SECONDS:-300}
     volumes:
       # Access and metrics logs (rotated, at most 30 MiB each) and the
       # hashed client counts.

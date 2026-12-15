@@ -413,6 +413,12 @@ pub fn render_portrait(
         .flat_map(|board| &board.departures)
         .filter(|row| row.effective() > now)
         .filter(|row| removes.is_none_or(|minutes| !too_late(row, now, minutes, run)))
+        .collect();
+    layout.slots = slots as usize;
+    layout.rows_total = rows.len();
+    let rows: Vec<&Departure> = rows
+        .into_iter()
+        .skip(options.row_offset)
         .take(slots as usize)
         .collect();
     for (index, row) in rows.iter().enumerate() {

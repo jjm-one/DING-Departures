@@ -202,6 +202,7 @@ pub(crate) fn sample(now: Time, minutes: &[i64]) -> Snapshot {
             pull: Default::default(),
         }],
         requests: Default::default(),
+        sources: Default::default(),
     }
 }
 
@@ -254,6 +255,7 @@ mod tests {
                 pull: Default::default(),
             }],
             requests: Default::default(),
+            sources: Default::default(),
         };
         let list = render::list_layout(PANEL);
         let frame =
@@ -300,6 +302,7 @@ mod tests {
             timetable: Default::default(),
             boards: Vec::new(),
             requests: Default::default(),
+            sources: Default::default(),
         };
         snapshot.boards.push(Board {
             id: "stop".into(),

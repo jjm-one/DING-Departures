@@ -149,7 +149,12 @@ impl Endpoint {
                     .ok()
                     .and_then(|payload| feed::swu::next_departure(&payload, now))
                     .map(|at| at - now);
-                let fresh = departures_ttl(next);
+                // An empty SWU answer ("no departures found") is more often
+                // a gap at SWU than a quiet stop: kept only for the minimum.
+                let fresh = match next {
+                    Some(_) => departures_ttl(next),
+                    None => STOP_FLOOR,
+                };
                 (fresh, fresh + DEPARTURES_GRACE)
             }
         }
@@ -302,6 +307,8 @@ struct Server {
     counters: Mutex<Counters>,
     /// Distinct clients, access log, and metrics.
     usage: Mutex<ding_departures::usage::Usage>,
+    /// Whether DING and SWU are up.
+    sources: Mutex<Sources>,
     started_at: DateTime<Utc>,
     started: Instant,
 }
@@ -526,6 +533,46 @@ async fn api_limit(
     next.run(request).await
 }
 
+/// DING's and SWU's health, from every request and a periodic check.
+#[derive(Default)]
+struct Sources {
+    health: ding_departures::monitor::Sources,
+    /// Vehicles on a trip in SWU's last vehicle list.
+    swu_vehicles: Option<usize>,
+    swu_vehicles_at: Option<DateTime<Utc>>,
+}
+
+impl Sources {
+    fn record(
+        &mut self,
+        endpoint: Endpoint,
+        result: &Result<Bytes, (String, Option<Duration>)>,
+        now: DateTime<Utc>,
+    ) {
+        match (endpoint, result) {
+            (Endpoint::Swu, Err((message, _))) => self.health.swu.failure(now, message),
+            (Endpoint::Swu, Ok(body)) => {
+                let rows = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|payload| {
+                        payload["StopPassage"]["DepartureData"]
+                            .as_array()
+                            .map(Vec::len)
+                    })
+                    .unwrap_or(0);
+                self.health.swu_answer(rows, now);
+            }
+            (_, Ok(_)) => self.health.ding.success(now),
+            (_, Err((message, _))) => self.health.ding.failure(now, message),
+        }
+    }
+
+    /// Whether SWU stop requests pause now, and for how many seconds.
+    fn swu_pause(&self, now: DateTime<Utc>) -> Option<u64> {
+        self.health.swu_pause(now)
+    }
+}
+
 /// Where an answer came from, sent as `X-Cache` and kept in the access log.
 #[derive(Clone, Copy, PartialEq)]
 enum Outcome {
@@ -568,7 +615,39 @@ async fn access(State(server): State<Arc<Server>>, request: Request, next: Next)
         },
         Utc::now(),
     );
+    let mut response = response;
+    let (ding, swu) = {
+        let sources = lock(&server.sources);
+        (
+            source_header(&sources.health.ding),
+            source_header(&sources.health.swu),
+        )
+    };
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&ding) {
+        headers.insert("x-source-ding", value);
+    }
+    if server.swu_url.is_some()
+        && let Ok(value) = HeaderValue::from_str(&swu)
+    {
+        headers.insert("x-source-swu", value);
+    }
     response
+}
+
+/// `state` or `state; since=…` for the `X-Source-*` headers.
+fn source_header(source: &ding_departures::monitor::Source) -> String {
+    let state = serde_json::to_value(source.state)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    match source.since {
+        Some(since) => format!(
+            "{state}; since={}",
+            since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ),
+        None => state,
+    }
 }
 
 /// `refresh` tells the app how many seconds to wait before asking again.
@@ -783,6 +862,7 @@ impl Server {
             }
         }
         lock(&self.usage).upstream(endpoint.source(), result.is_ok(), elapsed);
+        lock(&self.sources).record(endpoint, &result, Utc::now());
         match result {
             Ok(plain) => {
                 let fetched_at = Utc::now();
@@ -976,6 +1056,14 @@ async fn swu(
         lock(&server.counters).cache_hits += 1;
         return json_answer(answer, &headers, Outcome::Hit, answer.refresh_after());
     }
+    // While SWU has no live data anywhere, one request per pause is enough.
+    if let Some(retry) = lock(&server.sources).swu_pause(Utc::now()) {
+        return failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SWU has no live data at the moment",
+            Some(retry),
+        );
+    }
     let stale = |server: &Server, retry: u64, message: &str| match cached
         .as_ref()
         .filter(|answer| answer.kept())
@@ -1004,6 +1092,58 @@ async fn swu(
             stale(&server, retry, "Stop was just asked for; try again shortly")
         }
         Upstream::Failed(message, retry) => stale(&server, retry, &message),
+    }
+}
+
+/// Checks DING and SWU every `every` seconds: DING with a stop search when
+/// no request reached it meanwhile, SWU with its vehicle list, which shows
+/// how many vehicles are on a trip.
+async fn check_sources(server: std::sync::Weak<Server>, every: u64) {
+    let every = Duration::from_secs(every);
+    loop {
+        tokio::time::sleep(every).await;
+        let Some(server) = server.upgrade() else {
+            break;
+        };
+        let now = Utc::now();
+        let quiet = {
+            let sources = lock(&server.sources);
+            let last = sources
+                .health
+                .ding
+                .last_ok
+                .max(sources.health.ding.last_failure);
+            last.is_none_or(|last| (now - last).to_std().unwrap_or_default() >= every)
+        };
+        if quiet {
+            let result = server
+                .fetch(
+                    "DING",
+                    &server.stops_url,
+                    &feed::stops_query("Ulm Hauptbahnhof", Language::De),
+                    feed::LIMIT,
+                )
+                .await;
+            lock(&server.sources).record(Endpoint::Stops, &result, Utc::now());
+        }
+        if let Some(departures) = &server.swu_url {
+            let url = departures.replace(feed::swu::DEPARTURES_PATH, "/vehicle/trip/Trip");
+            let result = server
+                .fetch("SWU", &url, &[], feed::swu::RESPONSE_LIMIT)
+                .await;
+            let mut sources = lock(&server.sources);
+            match result {
+                Ok(body) => {
+                    sources.swu_vehicles = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|payload| {
+                            ding_departures::monitor::swu_vehicles_on_trips(&payload)
+                        });
+                    sources.swu_vehicles_at = Some(Utc::now());
+                }
+                Err((message, _)) => sources.health.swu.failure(Utc::now(), &message),
+            }
+        }
     }
 }
 
@@ -1125,6 +1265,16 @@ async fn status(State(server): State<Arc<Server>>) -> Response {
     };
     let backoff = left(&server.backoff_until);
     let swu_backoff = left(&server.swu_backoff_until);
+    let sources = {
+        let sources = lock(&server.sources);
+        serde_json::json!({
+            "ding": sources.health.ding,
+            "swu": sources.health.swu,
+            "swu_vehicles_on_trips": sources.swu_vehicles,
+            "swu_vehicles_checked_at": sources.swu_vehicles_at,
+            "swu_paused_seconds": sources.swu_pause(Utc::now()),
+        })
+    };
     let body = serde_json::json!({
         "api_version": ding_departures::http_api::VERSION_V1,
         "service": "public-web",
@@ -1150,6 +1300,7 @@ async fn status(State(server): State<Arc<Server>>) -> Response {
         },
         "counters": counters,
         "usage": usage_summary(&lock(&server.usage)),
+        "sources": sources,
     });
     ([(header::CACHE_CONTROL, "no-store")], axum::Json(body)).into_response()
 }
@@ -1301,6 +1452,11 @@ async fn main() -> Result<()> {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(900)
         .clamp(10, 86_400);
+    let probe_every = env::var("PUBLIC_WEB_PROBE_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(300)
+        .clamp(10, 3600);
     // SWU: its public address, another base for tests, or `off`.
     let swu_base = env::var("PUBLIC_WEB_SWU_BASE").unwrap_or_default();
     let swu_base = match swu_base.trim() {
@@ -1333,6 +1489,7 @@ async fn main() -> Result<()> {
         asked: Mutex::default(),
         counters: Mutex::default(),
         usage: Mutex::new(usage),
+        sources: Mutex::default(),
         started_at: Utc::now(),
         started: now,
     });
@@ -1347,6 +1504,7 @@ async fn main() -> Result<()> {
         }
     });
     tokio::spawn(refresh_swu_index(Arc::downgrade(&server)));
+    tokio::spawn(check_sources(Arc::downgrade(&server), probe_every));
     let weak = Arc::downgrade(&server);
     tokio::spawn(async move {
         loop {
@@ -1456,6 +1614,45 @@ mod tests {
         cache.prune();
         assert!(cache.entries.is_empty());
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn swu_without_live_data_pauses_and_recovers() {
+        use ding_departures::monitor::State;
+        let at = |minute: i64| {
+            "2026-12-15T15:00:00Z".parse::<DateTime<Utc>>().unwrap()
+                + chrono::TimeDelta::minutes(minute)
+        };
+        let empty = Ok(Bytes::from_static(
+            br#"{"StopPassage":{"State":"no departures found"}}"#,
+        ));
+        let full = Ok(Bytes::from_static(
+            br#"{"StopPassage":{"State":"ok","DepartureData":[{"RouteName":"2"}]}}"#,
+        ));
+        let mut sources = Sources::default();
+        sources.record(Endpoint::Swu, &full, at(0));
+        assert_eq!(sources.health.swu.state, State::Up);
+        // Empty answers: a quiet stop for a while, then no live data.
+        sources.record(Endpoint::Swu, &empty, at(1));
+        sources.record(Endpoint::Swu, &empty, at(6));
+        assert_eq!(sources.health.swu.state, State::Up);
+        assert_eq!(sources.swu_pause(at(6)), None);
+        sources.record(Endpoint::Swu, &empty, at(11));
+        assert_eq!(sources.health.swu.state, State::NoLiveData);
+        assert_eq!(sources.swu_pause(at(12)), Some(240));
+        assert_eq!(sources.swu_pause(at(16)), None);
+        // Departures again: up, no pause.
+        sources.record(Endpoint::Swu, &full, at(16));
+        assert_eq!(sources.health.swu.state, State::Up);
+        assert_eq!(sources.health.swu.outages.len(), 1);
+        // DING failures count for DING only.
+        let failed: Result<Bytes, (String, Option<Duration>)> =
+            Err(("DING request timed out".into(), None));
+        for minute in 20..23 {
+            sources.record(Endpoint::Departures, &failed, at(minute));
+        }
+        assert_eq!(sources.health.ding.state, State::Down);
+        assert_eq!(sources.health.swu.state, State::Up);
     }
 
     #[test]

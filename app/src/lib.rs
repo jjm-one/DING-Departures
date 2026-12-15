@@ -121,10 +121,29 @@ struct App {
     notices: Notices,
     /// Where a swipe on the board began.
     swipe: Option<(f64, f64)>,
+    /// The board's scrolling: when it last moved, wheel movement not yet
+    /// turned into rows, and the offset the "to top" button shows.
+    scroll: Scroll,
     /// Open disclosures in the settings (`stop:<id>`, `services:<id>`), kept
     /// when the list is drawn again.
     open: std::collections::BTreeSet<String>,
 }
+
+/// How the board is scrolled to later departures.
+#[derive(Default)]
+struct Scroll {
+    moved_ms: f64,
+    wheel: f64,
+    shown: Option<usize>,
+}
+
+/// A scrolled board returns to the next departures after this long
+/// untouched.
+const SCROLL_RESET_MS: f64 = 60_000.0;
+/// Wheel movement, in pixels, that scrolls one row.
+const WHEEL_ROW: f64 = 60.0;
+/// A swipe this long, in pixels, scrolls one row.
+const SWIPE_ROW: f64 = 50.0;
 
 /// The animation frame callback, made once.
 type FrameCallback = Closure<dyn FnMut(f64)>;
@@ -233,6 +252,7 @@ pub fn start() {
         timings: board::Timings::default(),
         notices: Notices::default(),
         swipe: None,
+        scroll: Scroll::default(),
         open: Default::default(),
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -335,8 +355,8 @@ fn update() {
                 if let Some(table) = by_id("board-text") {
                     dom::replace(&table, [pages::board_text(app)]);
                 }
-                if let Some(list) = by_id("more-departures") {
-                    dom::replace(&list, pages::more_departures(app));
+                if let Some(status) = by_id("source-status") {
+                    dom::replace(&status, pages::source_status(app));
                 }
             }
             Route::Debug if elapsed > 5_000.0 => {
@@ -375,6 +395,11 @@ fn refresh_board() {
         );
         view.draw(now_ms(), motion);
         app.timings = view.timings;
+        let offset = view.row_offset();
+        if app.scroll.shown != Some(offset) {
+            app.scroll.shown = Some(offset);
+            pages::update_scroll_top(language, offset);
+        }
         let (page, pages) = view.pages();
         let shown = (page, pages, app.notices.paused);
         if app.notices.shown != Some(shown) {
@@ -457,6 +482,15 @@ fn tick() {
     if turn {
         turn_notice(1);
     }
+    // A board left scrolled returns to the next departures.
+    let reset = with(|app| {
+        app.board.as_ref().is_some_and(|view| view.row_offset() > 0)
+            && now_ms() - app.scroll.moved_ms >= SCROLL_RESET_MS
+    })
+    .unwrap_or(false);
+    if reset {
+        scroll_board(None);
+    }
     refresh_board();
     update();
     if with(|app| app.route == Route::Debug && now_ms() - app.server.fetched_ms > 10_000.0)
@@ -480,6 +514,32 @@ fn turn_notice(by: i8) {
     refresh_board();
 }
 
+/// Scrolls the board by `rows` (down when positive); `None` goes back to the
+/// next departures. Says whether the board moved.
+fn scroll_board(rows: Option<isize>) -> bool {
+    let moved = with(|app| {
+        let Some(view) = app.board.as_mut() else {
+            return false;
+        };
+        let moved = match rows {
+            Some(rows) => view.scroll(rows),
+            None => view.scroll_to_top(),
+        };
+        app.scroll.moved_ms = now_ms();
+        moved
+    })
+    .unwrap_or(false);
+    if moved {
+        refresh_board();
+    }
+    moved
+}
+
+/// Rows a page key scrolls.
+fn page_rows() -> isize {
+    with(|app| app.board.as_ref().map_or(1, BoardView::page_rows)).unwrap_or(1)
+}
+
 /// Stops or resumes turning the notice pages.
 fn pause_notices() {
     with(|app| {
@@ -500,8 +560,9 @@ fn fetch_departures(id: String) {
             return None;
         }
         state.started(now);
-        // SWU serves Ulm and Neu-Ulm; the relay answers 404 elsewhere.
-        let ask_swu = !state.no_swu && (id.starts_with("de:08421:") || id.starts_with("de:09775:"));
+        // The relay knows SWU's stops (Ulm, Neu-Ulm and some around them)
+        // and answers 404 for the rest without asking SWU.
+        let ask_swu = !state.no_swu;
         Some((app.settings.language, ask_swu))
     })
     .flatten() else {
@@ -570,7 +631,7 @@ fn fetch_departures(id: String) {
                     let fetched_at = answer.fetched_at.unwrap_or(now);
                     match data::board(stop, walk_lead, run, &answer.json, fetched_at, now) {
                         Ok(mut board) => {
-                            state.sharpen(&mut board);
+                            state.sharpen(&mut board, now);
                             state.services = Some(feed::service_catalog(&answer.json));
                             state.last_payload =
                                 (answer.bytes <= 256 * 1024).then_some(answer.json);
@@ -757,7 +818,7 @@ fn edit_services(
                     data::board(stop, walk_lead, run, payload, fetched_at, Utc::now()).ok()
                 })
                 .map(|mut board| {
-                    state.sharpen(&mut board);
+                    state.sharpen(&mut board, Utc::now());
                     board.pull = state.pull.clone();
                     board
                 });
@@ -847,6 +908,10 @@ fn listen() {
             "notice-next" => turn_notice(1),
             "notice-previous" => turn_notice(-1),
             "notice-pause" => pause_notices(),
+            "scroll-top" => {
+                event.prevent_default();
+                scroll_board(None);
+            }
             "add" => {
                 let Some(index) = element
                     .get_attribute("data-index")
@@ -1070,6 +1135,24 @@ fn listen() {
             "ArrowRight" => turn_notice(1),
             "ArrowLeft" => turn_notice(-1),
             " " | "k" => pause_notices(),
+            "ArrowDown" => {
+                scroll_board(Some(1));
+            }
+            "ArrowUp" => {
+                scroll_board(Some(-1));
+            }
+            "PageDown" => {
+                scroll_board(Some(page_rows()));
+            }
+            "PageUp" => {
+                scroll_board(Some(-page_rows()));
+            }
+            "Home" => {
+                scroll_board(None);
+            }
+            "End" => {
+                scroll_board(Some(isize::MAX / 2));
+            }
             _ => return,
         }
         event.prevent_default();
@@ -1096,8 +1179,64 @@ fn listen() {
         );
         if dx.abs() > 50.0 && dx.abs() > 2.0 * dy.abs() {
             turn_notice(if dx < 0.0 { 1 } else { -1 });
+        } else if dy.abs() > 30.0 && dy.abs() > 1.5 * dx.abs() {
+            // Swiping up shows later departures, like scrolling a list.
+            let rows = ((dy.abs() / SWIPE_ROW).round() as isize).max(1);
+            scroll_board(Some(if dy < 0.0 { rows } else { -rows }));
         }
     });
+    on("pointercancel", |_, _| {
+        with(|app| app.swipe = None);
+    });
+    // The wheel scrolls the board's rows; the page only scrolls once the
+    // board can go no further. Not passive, so the board can keep it.
+    let wheel = Closure::<dyn FnMut(web_sys::Event)>::new(|event: web_sys::Event| {
+        let Some(wheel) = event.dyn_ref::<web_sys::WheelEvent>() else {
+            return;
+        };
+        let on_board = event
+            .target()
+            .and_then(|target| target.dyn_into::<Element>().ok())
+            .is_some_and(|target| target.closest("#board-area").ok().flatten().is_some());
+        if !on_board || wheel.ctrl_key() {
+            return;
+        }
+        let unit = match wheel.delta_mode() {
+            web_sys::WheelEvent::DOM_DELTA_LINE => 40.0,
+            web_sys::WheelEvent::DOM_DELTA_PAGE => 800.0,
+            _ => 1.0,
+        };
+        let rows = with(|app| {
+            // A pause resets the wheel, so slow turns still count.
+            if now_ms() - app.scroll.moved_ms > 400.0 {
+                app.scroll.wheel = 0.0;
+            }
+            app.scroll.wheel += wheel.delta_y() * unit;
+            let rows = (app.scroll.wheel / WHEEL_ROW).trunc();
+            app.scroll.wheel -= rows * WHEEL_ROW;
+            app.scroll.moved_ms = now_ms();
+            rows as isize
+        })
+        .unwrap_or(0);
+        // A board with later departures keeps the wheel; others leave it
+        // to the page.
+        let scrolls = with(|app| app.board.as_ref().is_some_and(|view| view.max_offset() > 0))
+            .unwrap_or(false);
+        if rows != 0 {
+            scroll_board(Some(rows));
+        }
+        if scrolls {
+            event.prevent_default();
+        }
+    });
+    let options = web_sys::AddEventListenerOptions::new();
+    options.set_passive(false);
+    let _ = dom::document().add_event_listener_with_callback_and_add_event_listener_options(
+        "wheel",
+        wheel.as_ref().unchecked_ref(),
+        &options,
+    );
+    wheel.forget();
     let hash = Closure::<dyn FnMut()>::new(|| {
         let route = Route::parse(&window().location().hash().unwrap_or_default());
         with(|app| {

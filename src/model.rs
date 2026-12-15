@@ -220,6 +220,9 @@ pub struct Snapshot {
     pub boards: Vec<Board>,
     /// DING requests of the collector.
     pub requests: crate::health::RequestStats,
+    /// Whether DING and SWU answer, as the collector sees them.
+    #[serde(default)]
+    pub sources: crate::monitor::Sources,
 }
 
 impl Snapshot {
@@ -447,6 +450,7 @@ mod tests {
                 pull: Pull::default(),
             }],
             requests: Default::default(),
+            sources: Default::default(),
         };
         assert_eq!(snapshot.active(start), (0, 100));
         assert_eq!(

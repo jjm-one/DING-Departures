@@ -400,12 +400,14 @@ fn swu_times_are_relayed_per_stop_and_cached() {
     let (head, _) = server.get("/api/v1/swu?stop=de%3A08421%3A1350", "");
     assert!(head.starts_with("http/1.1 200"), "{head}");
     assert_eq!(ding.departures.load(Ordering::SeqCst), 1);
-    // Stops outside SWU's list: 404, without asking SWU.
+    // Stops outside Ulm and Neu-Ulm: 404, without asking SWU.
     let (head, _) = server.get("/api/v1/swu?stop=de%3A08425%3A1350", "");
     assert!(head.starts_with("http/1.1 404"), "{head}");
-    let (head, _) = server.get("/api/v1/swu?stop=de%3A08421%3A9999", "");
-    assert!(head.starts_with("http/1.1 404"), "{head}");
     assert_eq!(ding.departures.load(Ordering::SeqCst), 1);
+    // An Ulm stop missing from SWU's list is still tried by its number.
+    let (head, _) = server.get("/api/v1/swu?stop=de%3A08421%3A9999", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert_eq!(ding.departures.load(Ordering::SeqCst), 2);
 }
 
 /// Starts `command` on port 0 and reads the port it bound from its log

@@ -323,6 +323,7 @@ mod tests {
                 pull: Pull::default(),
             }],
             requests: RequestStats::default(),
+            sources: Default::default(),
         }
     }
 

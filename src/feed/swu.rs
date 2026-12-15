@@ -59,8 +59,14 @@ pub fn stop_index(payload: &Value) -> BTreeMap<String, u32> {
         else {
             continue;
         };
+        // Only platform codes in DING's form (`de:08421:1350:1:C`) map a
+        // stop; numeric codes are left to the DING-number fallback.
         for point in stop["StopPoints"].as_array().into_iter().flatten() {
-            if let Some(id) = point["StopPointCode"].as_str().and_then(stop_of) {
+            if let Some(id) = point["StopPointCode"]
+                .as_str()
+                .filter(|code| code.starts_with("de:"))
+                .and_then(stop_of)
+            {
                 index.entry(id).or_insert(number);
             }
         }
@@ -73,8 +79,10 @@ pub fn stop_index(payload: &Value) -> BTreeMap<String, u32> {
 /// shares. Answers are checked against the stop (see `passages`), so a
 /// wrong guess only means no SWU times.
 pub fn stop_number(id: &str, index: Option<&BTreeMap<String, u32>>) -> Option<u32> {
-    if let Some(index) = index.filter(|index| !index.is_empty()) {
-        return index.get(id).copied();
+    // From the stop list if it has the stop; else the DING number, since a
+    // list in another form must not hide every stop.
+    if let Some(number) = index.and_then(|index| index.get(id)) {
+        return Some(*number);
     }
     let number = id
         .strip_prefix("de:08421:")
@@ -121,6 +129,13 @@ pub fn passages(payload: &Value, id: &str) -> Vec<Passage> {
         .collect()
 }
 
+/// Whether SWU's and DING's line names mean the same line (`"2"`, `"N1"`;
+/// case and spaces aside).
+fn same_line(swu: &str, ding: &str) -> bool {
+    let key = |line: &str| line.split_whitespace().collect::<String>().to_uppercase();
+    key(swu) == key(ding)
+}
+
 /// The platform letter of a DING platform text (`"C"`, `"Steig C"`).
 fn platform_key(platform: &str) -> String {
     platform
@@ -131,24 +146,35 @@ fn platform_key(platform: &str) -> String {
 }
 
 /// Puts SWU's actual times on the DING departures they match: same line and
-/// scheduled time, and the same platform when both name one. A departure
-/// that matches more than one SWU row keeps DING's time. Cancelled rows are
-/// left alone; SWU does not report cancellations. Returns how many rows
-/// took SWU's time.
+/// scheduled time. DING and SWU name platforms differently, so the platform
+/// only decides between two SWU rows of the same line and minute (both
+/// directions at once, say); if it cannot, DING's time stays. Cancelled
+/// rows are left alone; SWU does not report cancellations. Returns how many
+/// rows took SWU's time.
 pub fn merge(departures: &mut [Departure], passages: &[Passage]) -> usize {
     let mut merged = 0;
     for row in departures.iter_mut().filter(|row| !row.cancelled) {
-        let platform = platform_key(&row.platform);
-        let mut candidates = passages
+        let candidates: Vec<&Passage> = passages
             .iter()
-            .filter(|passage| passage.line == row.line && passage.scheduled == row.planned_at)
             .filter(|passage| {
-                platform.is_empty()
-                    || platform == "–"
-                    || passage.platform.is_empty()
-                    || platform_key(&passage.platform) == platform
-            });
-        if let (Some(passage), None) = (candidates.next(), candidates.next()) {
+                same_line(&passage.line, &row.line) && passage.scheduled == row.planned_at
+            })
+            .collect();
+        let chosen = match candidates.as_slice() {
+            [one] => Some(*one),
+            [] => None,
+            several => {
+                let platform = platform_key(&row.platform);
+                let mut same = several
+                    .iter()
+                    .filter(|passage| platform_key(&passage.platform) == platform);
+                match (same.next(), same.next()) {
+                    (Some(one), None) => Some(*one),
+                    _ => None,
+                }
+            }
+        };
+        if let Some(passage) = chosen {
             row.predicted_at = Some(passage.actual);
             merged += 1;
         }
@@ -156,6 +182,20 @@ pub fn merge(departures: &mut [Departure], passages: &[Passage]) -> usize {
     if merged > 0 {
         departures.sort_by(Departure::chronological);
     }
+    merged
+}
+
+/// How long after DING's time a departure is kept for SWU: SWU lists
+/// vehicles until they actually leave, often after DING dropped them.
+pub const GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+
+/// Lays SWU's times over departures parsed with `GRACE` (see
+/// `feed::parse_from`), then drops those gone by `now`: a late tram that
+/// DING already sent on comes back while SWU still sees it at the stop.
+/// Returns how many rows took SWU's time.
+pub fn sharpen(departures: &mut Vec<Departure>, passages: &[Passage], now: Time) -> usize {
+    let merged = merge(departures, passages);
+    departures.retain(|row| row.effective() > now);
     merged
 }
 
@@ -225,15 +265,16 @@ mod tests {
     fn merge_takes_swu_times_including_early_running() {
         let payload: Value = serde_json::from_str(SAMPLE).unwrap();
         let swu = passages(&payload, "de:08421:1350");
+        // DING's platform texts differ from SWU's: they do not stop a match.
         let mut rows = vec![
             row(
                 "12",
-                "E",
+                "4",
                 "2026-12-14T15:09:00+01:00",
                 Some("2026-12-14T15:12:00+01:00"),
             ),
             row("2", "Steig C", "2026-12-14T15:12:00+01:00", None),
-            row("4", "B", "2026-12-14T15:14:00+01:00", None),
+            row("4", "B", "2026-12-14T15:15:00+01:00", None),
             row("5", "A", "2026-12-14T15:14:00+01:00", None),
         ];
         let mut cancelled = row("4", "D", "2026-12-14T15:14:00+01:00", None);
@@ -254,7 +295,7 @@ mod tests {
             line("2").predicted_at,
             Some(at("2026-12-14T15:11:20+01:00"))
         );
-        // Another platform, another line, a cancellation: unchanged.
+        // Another minute, another line, a cancellation: unchanged.
         assert_eq!(line("4").predicted_at, None);
         assert_eq!(line("5").predicted_at, None);
         assert!(
@@ -279,6 +320,9 @@ mod tests {
         // With DING's platform the match is clear again.
         let mut rows = vec![row("7", "E", "2026-12-14T15:11:00+01:00", None)];
         assert_eq!(merge(&mut rows, &[passage("B"), passage("E")]), 1);
+        // One SWU row: taken whatever DING calls the platform.
+        let mut rows = vec![row("7", "3", "2026-12-14T15:11:00+01:00", None)];
+        assert_eq!(merge(&mut rows, &[passage("E")]), 1);
     }
 
     #[test]
@@ -294,6 +338,14 @@ mod tests {
         assert_eq!(stop_number("de:08421:1350", Some(&index)), Some(1350));
         assert_eq!(stop_number("de:09775:11011", Some(&index)), Some(5011));
         assert_eq!(stop_number("de:08425:1", Some(&index)), None);
+        // Not in the list: the DING number is tried; the answer is checked.
+        assert_eq!(stop_number("de:08421:1240", Some(&index)), Some(1240));
+        // Numeric platform codes do not map stops.
+        let numeric: Value = serde_json::from_str(
+            r#"{"StopAttributes":{"StopData":[{"StopNumber":1350,"StopPoints":[{"StopPointCode":135001}]}]}}"#,
+        )
+        .unwrap();
+        assert!(stop_index(&numeric).is_empty());
         // A single stop's answer has one object instead of a list.
         let single: Value = serde_json::from_str(
             r#"{"StopAttributes":{"StopData":{"StopNumber":1350,"StopPoints":[{"StopPointCode":"de:08421:1350:1:C"}]}}}"#,
@@ -305,6 +357,29 @@ mod tests {
         assert_eq!(stop_number("de:09775:1350", None), Some(1350));
         assert_eq!(stop_number("de:08425:1350", None), None);
         assert_eq!(stop_number("de:08421:13x0", None), None);
+    }
+
+    #[test]
+    fn the_stop_list_maps_stops_whose_numbers_differ() {
+        // From SWU's list: Science Park II and III carry each other's DING
+        // numbers; a stop outside Ulm and Neu-Ulm; numeric codes.
+        let payload: Value = serde_json::from_str(
+            r#"{"StopAttributes":{"StopData":[
+                {"StopNumber":1249,"StopName":"Science Park II","StopPoints":[{"StopPointCode":"de:08421:1250:0:11"},{"StopPointCode":"de:08421:1250:0:1"}]},
+                {"StopNumber":1250,"StopName":"Science Park III","StopPoints":[{"StopPointCode":"de:08421:1249:0:2"}]},
+                {"StopNumber":3676,"StopName":"Hirsch Dellmensingen","StopPoints":[{"StopPointCode":"de:08425:3676:0:1"}]},
+                {"StopNumber":1701,"StopPoints":[{"StopPointCode":"de:09775:1701:1:1"},{"StopPointCode":"170192"}]},
+                {"StopNumber":1099,"StopPoints":[{"StopPointCode":"de:08421:1099:96"}]}
+            ]}}"#,
+        )
+        .unwrap();
+        let index = stop_index(&payload);
+        assert_eq!(stop_number("de:08421:1250", Some(&index)), Some(1249));
+        assert_eq!(stop_number("de:08421:1249", Some(&index)), Some(1250));
+        assert_eq!(stop_number("de:08425:3676", Some(&index)), Some(3676));
+        assert_eq!(stop_number("de:09775:1701", Some(&index)), Some(1701));
+        assert_eq!(stop_number("de:08421:1099", Some(&index)), Some(1099));
+        assert_eq!(index.len(), 5);
     }
 
     #[test]

@@ -457,44 +457,36 @@ a {
 /* Board: it fills the window below the bar, upright on phones held upright.
    The app sizes the canvas to the area; the board names the stop itself. */
 .board-page {
-  width: min(1600px, calc(100% - 24px));
-  padding: max(10px, env(safe-area-inset-top)) 0 max(10px, env(safe-area-inset-bottom));
-}
-/* The board fills the screen but leaves the "more departures" bar in
-   view; the list opens below it and the page scrolls. */
-.board-screen {
   display: flex;
   flex-direction: column;
-  height: calc(100dvh - 76px - env(safe-area-inset-top));
+  width: min(1600px, calc(100% - 24px));
+  height: 100dvh;
+  padding: max(10px, env(safe-area-inset-top)) 0 max(10px, env(safe-area-inset-bottom));
 }
-.more-departures {
-  margin: 8px 0 14px;
-  border-top: 1px solid var(--line);
-}
-.more-departures > summary {
+/* DING down, SWU without live times: small chips above the board. */
+.source-status {
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
   justify-content: center;
   gap: 6px;
-  min-height: 44px;
-  color: var(--quiet);
+  flex: none;
+}
+.source-status:not(:empty) {
+  margin: -4px 0 8px;
+}
+.source-chip {
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.8125rem;
   font-weight: 600;
-  list-style: none;
-  cursor: pointer;
+  color: var(--quiet);
+  background: var(--paper);
+  box-shadow: 0 0 0 1px var(--border);
 }
-.more-departures > summary::-webkit-details-marker {
-  display: none;
-}
-.more-departures > summary .icon {
-  transition: transform 0.25s var(--ease);
-}
-.more-departures[open] > summary .icon {
-  transform: rotate(180deg);
-}
-.more-departures .departures {
-  max-width: 760px;
-  margin: 0 auto;
-  animation: fade 0.3s var(--ease) both;
+.source-chip.error {
+  color: #fff;
+  background: #c62828;
+  box-shadow: none;
 }
 .board-page .bar {
   justify-content: space-between;
@@ -522,6 +514,36 @@ a {
   display: grid;
   place-items: start center;
   overflow: hidden;
+  position: relative;
+}
+/* Shown while the board is scrolled to later departures. */
+.scroll-top {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 2px 12px 2px 8px;
+  border: 0;
+  border-radius: 999px;
+  color: #fff;
+  background: color-mix(in srgb, var(--ink) 82%, transparent);
+  box-shadow: 0 4px 14px #00000033;
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+  transform: translateX(-50%);
+  animation: fade 0.2s var(--ease) both;
+}
+.scroll-top[hidden] {
+  display: none;
+}
+.scroll-top .icon {
+  width: 18px;
+  height: 18px;
 }
 #board {
   display: block;
@@ -532,7 +554,8 @@ a {
   box-shadow:
     0 0 0 1px var(--border),
     0 14px 40px #00000012;
-  touch-action: pan-y;
+  /* Swipes scroll the rows and turn the notices. */
+  touch-action: none;
 }
 .notice-controls {
   display: flex;

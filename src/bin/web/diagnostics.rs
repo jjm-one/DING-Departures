@@ -157,6 +157,7 @@ pub fn report(web: &Web, memory: &Memory) -> serde_json::Value {
         "collector": memory.board.as_deref().map(|snapshot| serde_json::json!({
             "started_at": snapshot.started_at, "updated_at": snapshot.updated_at,
             "timetable": snapshot.timetable, "requests": snapshot.requests,
+            "sources": snapshot.sources,
             "stations": snapshot.boards.iter().map(|board| serde_json::json!({
                 "id": board.id, "name": board.name, "source": board.source,
                 "departures": board.departures.len(),
@@ -329,6 +330,70 @@ pub fn escape(value: &str) -> String {
 pub enum Row {
     Text(String, String),
     Health(String, Health),
+}
+
+/// DING's and SWU's state, last good answer, availability and recent
+/// outages, as the collector sees them.
+fn source_rows(words: &Words, sources: &ding_departures::monitor::Sources) -> Vec<Row> {
+    use ding_departures::monitor::State;
+    let t = |de, en| words.t(de, en);
+    let state = |state: State| match state {
+        State::Up => t("erreichbar", "up"),
+        State::Down => t("gestört", "down"),
+        State::NoLiveData => t("ohne Live-Daten", "no live data"),
+        State::Unknown => t("noch unbekannt", "not known yet"),
+    };
+    let mut rows = Vec::new();
+    for (name, source) in [("DING", &sources.ding), ("SWU", &sources.swu)] {
+        let since = source.since.map_or(String::new(), |since| {
+            format!(" {} {}", t("seit", "since"), words.when(Some(since)))
+        });
+        rows.push(text(
+            &format!("{name}: {}", t("Zustand", "state")),
+            format!("{}{since}", state(source.state)),
+        ));
+        rows.push(text(
+            &format!("{name}: {}", t("letzte gute Antwort", "last good answer")),
+            words.when(source.last_ok),
+        ));
+        if let Some(error) = &source.last_error {
+            rows.push(text(
+                &format!("{name}: {}", t("letzter Fehler", "last error")),
+                format!("{} · {error}", words.when(source.last_failure)),
+            ));
+        }
+        rows.push(text(
+            &format!("{name}: {}", t("Verfügbarkeit 24 h", "availability 24 h")),
+            source.availability.map_or("—".into(), |share| {
+                format!("{} %", words.number(share, 1))
+            }),
+        ));
+        for outage in source.outages.iter().take(5) {
+            rows.push(text(
+                &format!("{name}: {}", t("Störung", "outage")),
+                format!(
+                    "{} – {} · {} · {}",
+                    words.when(Some(outage.from)),
+                    outage.until.map_or_else(
+                        || t("jetzt", "now").to_owned(),
+                        |until| words.when(Some(until))
+                    ),
+                    state(outage.state),
+                    outage.reason
+                ),
+            ));
+        }
+    }
+    if let Some(seconds) = sources.swu_pause(words.now) {
+        rows.push(text(
+            t(
+                "SWU-Anfragen pausiert (keine Live-Daten)",
+                "SWU requests paused (no live data)",
+            ),
+            format!("{seconds} s"),
+        ));
+    }
+    rows
 }
 
 fn text(key: &str, value: impl Into<String>) -> Row {
@@ -507,6 +572,11 @@ pub async fn page(State(web): State<Arc<Web>>) -> Response {
             ]);
         }
         section(&mut html, &words, t("Aufrufe", "Requests"), &rows);
+    }
+
+    if let Some(snapshot) = snapshot {
+        let rows = source_rows(&words, &snapshot.sources);
+        section(&mut html, &words, t("Datenquellen", "Data sources"), &rows);
     }
 
     if let Some(status) = &panel {

@@ -485,53 +485,6 @@ pub fn board_text(app: &App) -> Element {
     E::new("ul").children(rows).into()
 }
 
-/// How many departures the list below the board holds at most.
-const MORE_DEPARTURES: usize = 30;
-
-/// The departures after those the board shows, for the list below it.
-pub fn more_departures(app: &App) -> Vec<Element> {
-    let language = app.settings.language;
-    let Route::Board(id) = &app.route else {
-        return Vec::new();
-    };
-    let now = Utc::now();
-    let walk = app
-        .settings
-        .stop(id)
-        .and_then(SavedStop::effective_walk_minutes);
-    let shown = app.board.as_ref().map_or(0, |view| view.rows_shown());
-    let rows: Vec<Element> = app
-        .stops
-        .get(id)
-        .and_then(|state| state.board.as_ref())
-        .map(|board| board.as_shown(now))
-        .map(|board| {
-            board
-                .departures
-                .iter()
-                .filter(|row| row.effective() > now)
-                .filter(|row| !hidden(&board, row, now))
-                .skip(shown)
-                .take(MORE_DEPARTURES)
-                .map(|row| departure_item(language, row, walk, board.run_minutes, now))
-                .collect()
-        })
-        .unwrap_or_default();
-    if rows.is_empty() {
-        return vec![
-            E::new("li")
-                .class("hint")
-                .text(t(
-                    language,
-                    "Keine weiteren Abfahrten bekannt.",
-                    "No further departures known.",
-                ))
-                .into(),
-        ];
-    }
-    rows
-}
-
 fn control(action: &str, path: &str, label: &str) -> E {
     E::new("button")
         .class("icon-button")
@@ -629,6 +582,44 @@ pub fn notice_controls(language: Language, (page, pages, paused): (usize, usize,
     }
 }
 
+/// Shown over a board scrolled to later departures: back to the next ones.
+fn scroll_top(language: Language) -> Element {
+    let label = t(
+        language,
+        "Zurück zu den nächsten Abfahrten (Pos1)",
+        "Back to the next departures (Home)",
+    );
+    E::new("button")
+        .class("scroll-top")
+        .attr("type", "button")
+        .attr("id", "scroll-top")
+        .attr("data-action", "scroll-top")
+        .attr("aria-label", label)
+        .attr("title", label)
+        .attr("hidden", "")
+        .child(icon(icons::UP))
+        .child(E::new("span").attr("id", "scroll-top-label"))
+        .into()
+}
+
+/// Shows the "back to top" button while the board is scrolled.
+pub fn update_scroll_top(language: Language, offset: usize) {
+    let Some(button) = crate::dom::by_id("scroll-top") else {
+        return;
+    };
+    if offset == 0 {
+        let _ = button.set_attribute("hidden", "");
+    } else {
+        let _ = button.remove_attribute("hidden");
+    }
+    if let Some(label) = crate::dom::by_id("scroll-top-label") {
+        label.set_text_content(Some(&format!(
+            "+{offset} {}",
+            t(language, "nach oben", "to top")
+        )));
+    }
+}
+
 /// A stop's board, full width.
 pub fn board(app: &App, id: &str) -> Element {
     let language = app.settings.language;
@@ -670,54 +661,44 @@ pub fn board(app: &App, id: &str) -> Element {
         .attr("aria-label", t(language, "Vollbild", "Full screen"))
         .attr("title", t(language, "Vollbild", "Full screen"))
         .child(icon(icons::FULLSCREEN));
-    let more = E::new("details")
-        .class("more-departures")
-        .child(
-            E::new("summary")
-                .child(E::new("span").text(t(language, "Weitere Abfahrten", "More departures")))
-                .child(icon(icons::DOWN)),
-        )
-        .child(
-            E::new("ul")
-                .class("departures")
-                .attr("id", "more-departures")
-                .children(more_departures(app)),
-        );
     E::new("main")
         .class("page board-page")
+        .child(bar(language, &stop.title(), true, Some(fullscreen.into())))
         .child(
             E::new("div")
-                .class("board-screen")
-                .child(bar(language, &stop.title(), true, Some(fullscreen.into())))
+                .class("source-status")
+                .attr("id", "source-status")
+                .attr("aria-live", "polite")
+                .children(source_status(app)),
+        )
+        .child(
+            E::new("div")
+                .class("board-frame")
+                .attr("id", "board-frame")
                 .child(
                     E::new("div")
-                        .class("board-frame")
-                        .attr("id", "board-frame")
+                        .class("board-area")
+                        .attr("id", "board-area")
                         .child(
-                            E::new("div")
-                                .class("board-area")
-                                .attr("id", "board-area")
-                                .child(
-                                    E::new("canvas")
-                                        .attr("id", "board")
-                                        .attr("width", "800")
-                                        .attr("height", "480")
-                                        .attr("role", "img")
-                                        .attr(
-                                            "aria-label",
-                                            &format!(
-                                                "{} {}",
-                                                t(language, "Abfahrtstafel", "Departure board"),
-                                                stop.title()
-                                            ),
-                                        )
-                                        .attr("aria-describedby", "board-text"),
-                                ),
+                            E::new("canvas")
+                                .attr("id", "board")
+                                .attr("width", "800")
+                                .attr("height", "480")
+                                .attr("role", "img")
+                                .attr(
+                                    "aria-label",
+                                    &format!(
+                                        "{} {}",
+                                        t(language, "Abfahrtstafel", "Departure board"),
+                                        stop.title()
+                                    ),
+                                )
+                                .attr("aria-describedby", "board-text"),
                         )
-                        .child(notice_bar(language)),
-                ),
+                        .child(scroll_top(language)),
+                )
+                .child(notice_bar(language)),
         )
-        .child(more)
         .child(
             E::new("div")
                 .class("visually-hidden")
@@ -1489,16 +1470,67 @@ fn number(value: &Value) -> String {
     }
 }
 
+/// A source state for people.
+fn source_state_text(language: Language, state: &str) -> &'static str {
+    match state {
+        "up" => t(language, "erreichbar", "up"),
+        "down" => t(language, "gestört", "down"),
+        "no_live_data" => t(language, "ohne Live-Daten", "no live data"),
+        _ => t(language, "noch unbekannt", "not known yet"),
+    }
+}
+
+/// Chips above the board when DING is down or SWU has no live data for a
+/// stop that could use it.
+pub fn source_status(app: &App) -> Vec<Element> {
+    let language = app.settings.language;
+    let sources = crate::api::sources();
+    let mut chips = Vec::new();
+    let chip = |class: &str, text: String| -> Element {
+        E::new("span")
+            .class(&format!("source-chip {class}"))
+            .text(&text)
+            .into()
+    };
+    let since = |since: &Option<Time>| {
+        since.map_or(String::new(), |since| {
+            format!(" {} {}", t(language, "seit", "since"), clock(since))
+        })
+    };
+    if let Some((state, at)) = &sources.ding
+        && state == "down"
+    {
+        chips.push(chip(
+            "error",
+            format!("{}{}", t(language, "DING gestört", "DING down"), since(at)),
+        ));
+    }
+    let swu_stop = match &app.route {
+        Route::Board(id) => app.stops.get(id).is_some_and(|state| !state.no_swu),
+        _ => false,
+    };
+    if swu_stop
+        && let Some((state, at)) = &sources.swu
+        && matches!(state.as_str(), "down" | "no_live_data")
+    {
+        let text = if state == "down" {
+            t(language, "SWU gestört", "SWU down")
+        } else {
+            t(language, "SWU ohne Echtzeit", "SWU without live times")
+        };
+        chips.push(chip("quiet", format!("{text}{}", since(at))));
+    }
+    chips
+}
+
 /// Whether SWU's times are available for a stop and how many rows use them.
 fn swu_row(
     language: Language,
-    stop: &SavedStop,
     state: &crate::data::StopState,
     departures: usize,
 ) -> (String, String, bool) {
     let name = t(language, "SWU-Echtzeit", "SWU live times").to_owned();
-    let served = stop.id.starts_with("de:08421:") || stop.id.starts_with("de:09775:");
-    if !served || state.no_swu {
+    if state.no_swu {
         let text = t(
             language,
             "nicht verfügbar (keine SWU-Haltestelle)",
@@ -1823,6 +1855,103 @@ pub fn debug_sections(app: &App) -> Vec<Element> {
         )],
     };
     sections.push(section(t(language, "Server", "Server"), server));
+    if let Some(sources) = app
+        .server
+        .status
+        .as_ref()
+        .map(|status| &status["sources"])
+        .filter(|sources| sources.is_object())
+    {
+        let mut rows = Vec::new();
+        for (key, name) in [("ding", "DING"), ("swu", "SWU")] {
+            let source = &sources[key];
+            if !source.is_object() {
+                continue;
+            }
+            let since = source["since"]
+                .as_str()
+                .and_then(|since| since.parse::<Time>().ok());
+            let state = source["state"].as_str().unwrap_or("unknown");
+            rows.push((
+                format!("{name}: {}", t(language, "Zustand", "state")),
+                format!(
+                    "{}{}",
+                    source_state_text(language, state),
+                    since.map_or(String::new(), |since| format!(
+                        " {} {}",
+                        t(language, "seit", "since"),
+                        clock(since)
+                    ))
+                ),
+                matches!(state, "down" | "no_live_data"),
+            ));
+            rows.push(row(
+                &format!(
+                    "{name}: {}",
+                    t(language, "letzte gute Antwort", "last good answer")
+                ),
+                ago(
+                    language,
+                    source["last_ok"].as_str().and_then(|at| at.parse().ok()),
+                    now,
+                ),
+            ));
+            rows.push(row(
+                &format!(
+                    "{name}: {}",
+                    t(language, "Verfügbarkeit 24 h", "availability 24 h")
+                ),
+                source["availability"]
+                    .as_f64()
+                    .map_or("–".into(), |share| format!("{share} %")),
+            ));
+            for outage in source["outages"].as_array().into_iter().flatten().take(5) {
+                let from = outage["from"]
+                    .as_str()
+                    .and_then(|at| at.parse::<Time>().ok());
+                let until = outage["until"]
+                    .as_str()
+                    .and_then(|at| at.parse::<Time>().ok());
+                let (Some(from), state) = (from, outage["state"].as_str().unwrap_or("down")) else {
+                    continue;
+                };
+                rows.push((
+                    format!("{name}: {}", t(language, "Störung", "outage")),
+                    format!(
+                        "{}–{} · {} · {}",
+                        clock(from),
+                        until.map_or(t(language, "jetzt", "now").to_owned(), clock),
+                        source_state_text(language, state),
+                        outage["reason"].as_str().unwrap_or("")
+                    ),
+                    until.is_none(),
+                ));
+            }
+        }
+        if let Some(vehicles) = sources["swu_vehicles_on_trips"].as_u64() {
+            rows.push(row(
+                t(
+                    language,
+                    "SWU-Fahrzeuge auf Fahrten (letzte Prüfung)",
+                    "SWU vehicles on trips (last check)",
+                ),
+                vehicles.to_string(),
+            ));
+        }
+        if let Some(seconds) = sources["swu_paused_seconds"].as_u64() {
+            rows.push((
+                t(
+                    language,
+                    "SWU-Anfragen pausiert (keine Live-Daten)",
+                    "SWU requests paused (no live data)",
+                )
+                .to_owned(),
+                format!("{seconds} s"),
+                true,
+            ));
+        }
+        sections.push(section(t(language, "Datenquellen", "Data sources"), rows));
+    }
     if let Some(usage) = app.server.status.as_ref().map(|status| &status["usage"]) {
         let distinct = &usage["distinct_clients"];
         let window = &usage["last_window"];
@@ -1966,7 +2095,6 @@ pub fn debug_sections(app: &App) -> Vec<Element> {
                 ),
                 swu_row(
                     language,
-                    stop,
                     &state,
                     board.map_or(0, |board| board.departures.len()),
                 ),

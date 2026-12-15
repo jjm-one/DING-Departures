@@ -46,14 +46,18 @@ pub struct StopState {
 }
 
 impl StopState {
-    /// Lays SWU's live times over the board's DING departures.
-    pub fn sharpen(&mut self, board: &mut Board) {
-        self.swu_matched = ding_departures::feed::swu::merge(&mut board.departures, &self.swu);
+    /// Lays SWU's live times over the board's DING departures, then drops
+    /// those gone by `now`. Every board from `board` goes through here.
+    pub fn sharpen(&mut self, board: &mut Board, now: Time) {
+        self.swu_matched =
+            ding_departures::feed::swu::sharpen(&mut board.departures, &self.swu, now);
     }
 }
 
 /// Builds the board for `stop` from DING's departure monitor answer,
-/// fetched by the relay at `fetched_at`.
+/// fetched by the relay at `fetched_at`. It keeps departures DING sent on
+/// in the last minutes, for `StopState::sharpen` to revive with SWU's times
+/// or drop.
 pub fn board(
     stop: &SavedStop,
     walk_lead_minutes: u16,
@@ -90,7 +94,7 @@ pub fn board(
         walk_lead: walk_lead_minutes,
         run: run_minutes,
     };
-    let live = feed::parse(payload, &station, now)?;
+    let live = feed::parse_from(payload, &station, now, now - feed::swu::GRACE)?;
     Ok(Board {
         id: stop.id.clone(),
         name: stop.title(),
@@ -123,6 +127,7 @@ pub fn snapshot(board: &Board, language: Language, now: Time) -> Snapshot {
         timetable: Default::default(),
         boards: vec![board.clone()],
         requests: Default::default(),
+        sources: Default::default(),
     }
 }
 
@@ -264,6 +269,77 @@ mod tests {
             "dm": {"points": {"point": {"name": "Ehinger Tor", "ref": {"gid": "de:08421:1350"}}}},
             "departureList": rows
         })
+    }
+
+    /// Monday 14 December 2026, 15:12:30 at Ehinger Tor: DING's answer and
+    /// SWU's real answer from that afternoon.
+    #[test]
+    fn swu_times_reach_the_board_and_revive_departures_ding_dropped() {
+        let now: Time = "2026-12-14T14:12:30Z".parse().unwrap();
+        let at = |hour: u32, minute: u32| serde_json::json!({"year": 2026, "month": 12, "day": 14, "hour": hour, "minute": minute});
+        let row = |line: &str, platform: &str, minute: u32, real: Option<u32>| {
+            let mut row = serde_json::json!({
+                "servingLine": {"number": line, "direction": "Ziel", "motType": "5",
+                                "realtime": if real.is_some() { "1" } else { "0" }},
+                "platform": platform,
+                "dateTime": at(15, minute)
+            });
+            if let Some(real) = real {
+                row["realDateTime"] = at(15, real);
+            }
+            row
+        };
+        let ding = serde_json::json!({
+            "dm": {"points": {"point": {"name": "Ehinger Tor", "ref": {"gid": "de:08421:1350"}}}},
+            "departureList": [
+                // DING has line 12 gone at 15:12 and line 2 at 15:12.
+                row("12", "E", 9, Some(12)),
+                row("2", "C", 12, None),
+                row("4", "D", 14, None),
+                row("38", "A", 20, None)
+            ]
+        });
+        let swu: Value = serde_json::from_str(r#"{"StopPassage":{"ServiceCategory":"Departures","UpdateInterval":"15 seconds","ContentScope":"Standard","StopNumber":1350,"StopCode":"EHI","StopName":"Ehinger Tor","Limit":5,"OrderedBy":"DepartureTime ascending","State":"ok","CurrentTimestamp":"2026-12-14T15:13:58+01:00","DepartureData":[{"StopPointNumber":"04","StopPointCode":"de:08421:1350:1:E_Bau","PlatformName":"E","VehicleNumber":461,"VehicleCategory":5,"RouteNumber":12,"RouteName":"12","Status":1,"DepartureDirectionText":"Unterweiler","DepartureTimeScheduled":"2026-12-14T15:09:00+01:00","DepartureTimeActual":"2026-12-14T15:13:01+01:00","DepartureCountdown":-57,"DepartureDeviation":241},{"StopPointNumber":"03","StopPointCode":"de:08421:1350:1:B","PlatformName":"B","VehicleNumber":191,"VehicleCategory":5,"RouteNumber":7,"RouteName":"7","Status":1,"DepartureDirectionText":"Jungingen","DepartureTimeScheduled":"2026-12-14T15:11:00+01:00","DepartureTimeActual":"2026-12-14T15:13:19+01:00","DepartureCountdown":-39,"DepartureDeviation":139},{"StopPointNumber":"04","StopPointCode":"de:08421:1350:1:E_Bau","PlatformName":"E","VehicleNumber":186,"VehicleCategory":5,"RouteNumber":7,"RouteName":"7","Status":1,"DepartureDirectionText":"Kasernstraße","DepartureTimeScheduled":"2026-12-14T15:11:00+01:00","DepartureTimeActual":"2026-12-14T15:13:24+01:00","DepartureCountdown":-34,"DepartureDeviation":144},{"StopPointNumber":"01","StopPointCode":"de:08421:1350:1:C","PlatformName":"C","VehicleNumber":60,"VehicleCategory":1,"RouteNumber":2,"RouteName":"2","Status":1,"DepartureDirectionText":"Science Park II","DepartureTimeScheduled":"2026-12-14T15:12:00+01:00","DepartureTimeActual":"2026-12-14T15:13:27+01:00","DepartureCountdown":-31,"DepartureDeviation":87},{"StopPointNumber":"02","StopPointCode":"de:08421:1350:1:D","PlatformName":"D","VehicleNumber":629,"VehicleCategory":5,"RouteNumber":4,"RouteName":"4","Status":1,"DepartureDirectionText":"Wiblingen","DepartureTimeScheduled":"2026-12-14T15:14:00+01:00","DepartureTimeActual":"2026-12-14T15:14:00+01:00","DepartureCountdown":2,"DepartureDeviation":0}]}}"#).unwrap();
+        // Without SWU, DING's own view: lines 12 and 2 have gone.
+        let mut plain = StopState::default();
+        let mut alone = board(&stop(), LEAD, RUN, &ding, now, now).unwrap();
+        plain.sharpen(&mut alone, now);
+        let lines: Vec<_> = alone
+            .departures
+            .iter()
+            .map(|row| row.line.as_str())
+            .collect();
+        assert_eq!(lines, ["4", "38"]);
+        // With SWU, as the app does it: both are back, to the second.
+        let mut state = StopState {
+            swu: ding_departures::feed::swu::passages(&swu, "de:08421:1350"),
+            ..StopState::default()
+        };
+        let mut board = board(&stop(), LEAD, RUN, &ding, now, now).unwrap();
+        state.sharpen(&mut board, now);
+        assert_eq!(state.swu_matched, 3);
+        let shown: Vec<_> = board
+            .departures
+            .iter()
+            .map(|row| (row.line.as_str(), row.delay_minutes()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("12", Some(4)),
+                ("2", Some(1)),
+                ("4", Some(0)),
+                ("38", None)
+            ]
+        );
+        let local = |row: &ding_departures::model::Departure| {
+            row.effective()
+                .with_timezone(&chrono::FixedOffset::east_opt(3600).unwrap())
+                .format("%H:%M:%S")
+                .to_string()
+        };
+        assert_eq!(local(&board.departures[0]), "15:13:01");
+        assert_eq!(local(&board.departures[1]), "15:13:27");
     }
 
     #[test]

@@ -126,13 +126,20 @@ impl Swu {
     const INDEX_RETRY: Duration = Duration::from_secs(3600);
     const PAUSE: Duration = Duration::from_secs(300);
 
-    fn sharpen(&mut self, client: &reqwest::blocking::Client, id: &str, rows: &mut [Departure]) {
-        if rows.is_empty()
-            || self
-                .paused_until
-                .is_some_and(|until| Instant::now() < until)
+    /// SWU's departures for DING stop `id`; none without SWU. Each answer
+    /// counts towards SWU's health in `sources`.
+    fn passages(
+        &mut self,
+        client: &reqwest::blocking::Client,
+        id: &str,
+        sources: &mut ding_departures::monitor::Sources,
+    ) -> Vec<feed::swu::Passage> {
+        if self
+            .paused_until
+            .is_some_and(|until| Instant::now() < until)
+            || sources.swu_pause(Utc::now()).is_some()
         {
-            return;
+            return Vec::new();
         }
         if self
             .index
@@ -158,15 +165,21 @@ impl Swu {
         }
         let Some(number) = feed::swu::stop_number(id, self.index.as_ref().map(|(index, _)| index))
         else {
-            return;
+            return Vec::new();
         };
         match feed::swu_departures(client, number) {
             Ok(payload) => {
-                feed::swu::merge(rows, &feed::swu::passages(&payload, id));
+                let rows = payload["StopPassage"]["DepartureData"]
+                    .as_array()
+                    .map_or(0, Vec::len);
+                sources.swu_answer(rows, Utc::now());
+                feed::swu::passages(&payload, id)
             }
             Err(error) => {
+                sources.swu.failure(Utc::now(), &format!("{error:#}"));
                 eprintln!("{id}: {error:#}; SWU paused for {}s", Self::PAUSE.as_secs());
                 self.paused_until = Some(Instant::now() + Self::PAUSE);
+                Vec::new()
             }
         }
     }
@@ -246,6 +259,7 @@ fn main() -> Result<()> {
         timetable: TimetableStatus::default(),
         boards,
         requests: Default::default(),
+        sources: Default::default(),
     };
     let mut next_cache = tick;
     let mut next_offline = tick;
@@ -254,6 +268,7 @@ fn main() -> Result<()> {
     let mut requests = RequestLog::default();
     let mut job = None::<mpsc::Receiver<Result<Cache>>>;
     let mut swu = Swu::default();
+    let mut sources = ding_departures::monitor::Sources::default();
     save(&data_path, &mut snapshot, &cache, &status)?;
     loop {
         let mut changed = false;
@@ -350,14 +365,26 @@ fn main() -> Result<()> {
             pull.attempted_at = Some(Utc::now());
             let payload = feed::request(&client, station, config.display.language);
             let now = Utc::now();
-            let result =
-                payload.and_then(|payload| feed::parse(&payload, station, now).map_err(Into::into));
+            // Departures DING sent on in the last minutes stay until SWU's
+            // times are laid over them (see `swu::sharpen`).
+            let result = payload.and_then(|payload| {
+                feed::parse_from(&payload, station, now, now - feed::swu::GRACE).map_err(Into::into)
+            });
             pull.elapsed_ms = Some(tick.elapsed().as_millis() as u64);
             requests.record(now, result.is_ok());
+            match &result {
+                Ok(_) => sources.ding.success(now),
+                Err(failure) => sources.ding.failure(now, &failure.message),
+            }
             let interval;
             match result {
                 Ok(mut live) => {
-                    swu.sharpen(&client, &station.id, &mut live.departures);
+                    let passages = if live.departures.is_empty() {
+                        Vec::new()
+                    } else {
+                        swu.passages(&client, &station.id, &mut sources)
+                    };
+                    feed::swu::sharpen(&mut live.departures, &passages, now);
                     let scheduled;
                     let rows = if live.departures.is_empty() && schedule.is_some() {
                         scheduled = schedule
@@ -412,6 +439,7 @@ fn main() -> Result<()> {
         }
         if changed {
             snapshot.requests = requests.stats(Utc::now());
+            snapshot.sources = sources.clone();
             save(&data_path, &mut snapshot, &cache, &status)?;
         }
         let mut wake = due

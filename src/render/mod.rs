@@ -247,6 +247,9 @@ pub struct Options {
     /// For a browser that animates: no outlines around urgent "leave"
     /// cells and no pictograms where it draws moving figures.
     pub animated: bool,
+    /// Departure rows skipped at the top, for a browser board scrolled down
+    /// to later departures; 0 on the panel.
+    pub row_offset: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -322,6 +325,10 @@ pub struct RowBox {
 pub struct Layout {
     /// Departure rows, top to bottom.
     pub rows: Vec<RowBox>,
+    /// Rows that fit on the board.
+    pub slots: usize,
+    /// Upcoming departures that could be shown, scrolled or not.
+    pub rows_total: usize,
     /// The departure list: below the column headings, above the notices.
     pub list: Rect,
     /// Text regions that may animate independently from the notice icon and page counter.
@@ -748,8 +755,15 @@ pub fn render_layout(
         .filter(|row| row.effective() > now)
         .filter(|row| removes.is_none_or(|minutes| !too_late(row, now, minutes, run)))
         .collect();
+    layout.slots = slots as usize;
+    layout.rows_total = rows.len();
     let mut visible = 0;
-    for (index, row) in rows.into_iter().take(slots as usize).enumerate() {
+    for (index, row) in rows
+        .into_iter()
+        .skip(options.row_offset)
+        .take(slots as usize)
+        .enumerate()
+    {
         visible += 1;
         let y = ROWS_TOP + index as f32 * row_height;
         let middle = (y + row_height / 2.0).round();
@@ -1414,6 +1428,41 @@ mod tests {
                 pull: Default::default(),
             }],
             requests: Default::default(),
+            sources: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_scrolled_board_starts_at_later_departures() {
+        let now: Time = "2026-12-11T17:00:00Z".parse().unwrap();
+        let mut data = sample(now, None, 120);
+        let first = data.boards[0].departures[0].clone();
+        data.boards[0].departures = (0..30)
+            .map(|index| Departure {
+                planned_at: first.planned_at + TimeDelta::minutes(index),
+                predicted_at: None,
+                ..first.clone()
+            })
+            .collect();
+        let fallback = (Language::De, Palette::Tricolor);
+        for portrait in [false, true] {
+            let layout = |row_offset| {
+                let options = Options {
+                    row_offset,
+                    ..Options::default()
+                };
+                if portrait {
+                    render_portrait(Some(&data), now, Some(0), fallback, options, 900.0).1
+                } else {
+                    render_layout(Some(&data), now, Some(0), fallback, options).1
+                }
+            };
+            let (top, scrolled) = (layout(0), layout(3));
+            assert_eq!(top.rows_total, 30);
+            assert!(top.slots > 3 && top.rows.len() == top.slots);
+            assert_eq!(scrolled.rows[0].key, top.rows[3].key);
+            // Past the end, only the last departures remain.
+            assert_eq!(layout(29).rows.len(), 1);
         }
     }
 

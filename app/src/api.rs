@@ -16,6 +16,30 @@ const CLIENT_KEY: &str = "ding-client-id";
 
 thread_local! {
     static CLIENT_ID: String = make_client_id();
+    static SOURCES: std::cell::RefCell<Sources> = std::cell::RefCell::default();
+}
+
+/// DING's and SWU's state as the relay last reported it (`X-Source-*`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sources {
+    /// `up`, `down`, `no_live_data`, or `unknown`; with the time it began.
+    pub ding: Option<(String, Option<Time>)>,
+    pub swu: Option<(String, Option<Time>)>,
+}
+
+/// The sources' state from the latest answer.
+pub fn sources() -> Sources {
+    SOURCES.with(|sources| sources.borrow().clone())
+}
+
+/// `state; since=…` from a header.
+fn source_state(value: &str) -> (String, Option<Time>) {
+    let mut parts = value.split(';');
+    let state = parts.next().unwrap_or_default().trim().to_owned();
+    let since = parts
+        .filter_map(|part| part.trim().strip_prefix("since="))
+        .find_map(|since| since.parse().ok());
+    (state, since)
 }
 
 /// This browser's anonymous ID, as sent to the relay.
@@ -111,6 +135,13 @@ pub async fn get_with_signal(url: &str, signal: Option<&AbortSignal>) -> Result<
     let response: Response = response.dyn_into().map_err(|_| failure("no response"))?;
     let headers = response.headers();
     let header = |name: &str| headers.get(name).ok().flatten();
+    let reported = Sources {
+        ding: header("x-source-ding").map(|value| source_state(&value)),
+        swu: header("x-source-swu").map(|value| source_state(&value)),
+    };
+    if reported.ding.is_some() {
+        SOURCES.with(|sources| *sources.borrow_mut() = reported);
+    }
     let buffer = JsFuture::from(response.array_buffer().map_err(|_| failure("unreadable"))?)
         .await
         .map_err(|_| failure("connection broke off"))?;

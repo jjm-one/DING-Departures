@@ -26,6 +26,7 @@ pub mod http_api;
 pub mod config;
 pub mod health;
 pub mod model;
+pub mod monitor;
 pub mod storage;
 
 #[cfg(feature = "feed")]

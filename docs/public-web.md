@@ -33,16 +33,24 @@ The service worker caches the app shell and assets for offline use. Departure an
 
 ## DING relay
 
-| Endpoint                                     | Purpose                         | Cache                                                                                                         |
-| -------------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `/api/v1/departures?stop=<id>&lang=<de\|en>` | Departure monitor               | Shared per stop and language for 1–15 minutes, by the next departure (see below). Kept 10 minutes longer as stale fallback. |
+| Endpoint                                     | Purpose                         | Cache                                                                                                                               |
+| -------------------------------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `/api/v1/departures?stop=<id>&lang=<de\|en>` | Departure monitor               | Shared per stop and language for 1–15 minutes, by the next departure (see below). Kept 10 minutes longer as stale fallback.         |
 | `/api/v1/swu?stop=<id>`                      | SWU live departures             | Like departures: 1–15 minutes by the next departure, at most one SWU request per stop and minute. 404 for stops SWU does not serve. |
-| `/api/v1/stops?q=<name>&lang=<de\|en>`       | Stop search for 2–60 characters | Shared per query and language for one hour.                                                                   |
-| `/api/v1/status`                             | Server counters for diagnostics | Uncached.                                                                                                     |
+| `/api/v1/stops?q=<name>&lang=<de\|en>`       | Stop search for 2–60 characters | Shared per query and language for one hour.                                                                                         |
+| `/api/v1/status`                             | Server counters for diagnostics | Uncached.                                                                                                                           |
 
 The [API versioning guide](api.md) describes the version header and compatibility rules.
 
-Below the board, **More departures** opens a list of the next departures after those on the board, up to 30.
+The board scrolls to later departures: wheel, vertical swipe, or arrow up and down, Page up and Page down. A scrolled board shows a **to top** button with the number of rows skipped. Home or that button returns to the next departures, and so does a minute without scrolling.
+
+### Source monitoring
+
+The relay tracks DING and SWU from every upstream answer. A source is down after three failed requests in a row and up again with the next good answer. SWU has no live data when every SWU stop answer has been empty for 10 minutes in service hours (05:00–01:00). The relay then answers `/api/v1/swu` with 503 and `Retry-After` for five minutes before it asks SWU again. Every `PUBLIC_WEB_PROBE_SECONDS`, it checks DING with a stop search when no request reached DING meanwhile, and it reads SWU's vehicle list for the diagnostics.
+
+API answers carry `x-source-ding` and, with SWU on, `x-source-swu`: the state (`unknown`, `up`, `no_live_data`, `down`) and `since=<RFC 3339 time>`. Above the board, the app shows **DING down since …**, and on stops in SWU's network **SWU without live times since …** or **SWU down since …**. The diagnostics page lists state, last good answer, availability over 24 hours, and the last outages of both sources.
+
+The collector keeps the same record for the panel. The local diagnostics page shows it under **Data sources**; the panel shows DING outages as offline with the timetable.
 
 The diagnostics page shows this browser's anonymous client ID, per stop whether SWU times are available and how many departures use them, and the relay's DING and SWU response times, last errors, requested pauses, and requests refused for too many requests.
 
@@ -73,11 +81,11 @@ The relay allows four upstream requests at once, with a burst allowance of 90 an
 
 Each browser makes a random ID once, keeps it in local storage, and sends it as `X-Client-Id` with every API request. The relay keeps only a salted hash of it, never the ID or an IP address, and forgets a hash after 31 days. It counts distinct users over the last hour, day, week, and 30 days.
 
-| File in `PUBLIC_WEB_DATA` | Content                                                                                                   |
-| ------------------------- | --------------------------------------------------------------------------------------------------------- |
+| File in `PUBLIC_WEB_DATA` | Content                                                                                                         |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | `access.log`              | One line per API request: time, status, path, duration, cache outcome (`hit`, `fetched`, `stale`), client hash. |
-| `metrics.log`             | One JSON line per summary period, also printed to the service log as `metrics {…}`.                       |
-| `usage.json`              | The salt and the client hashes with their last visit, saved with each summary.                            |
+| `metrics.log`             | One JSON line per summary period, also printed to the service log as `metrics {…}`.                             |
+| `usage.json`              | The salt and the client hashes with their last visit, saved with each summary.                                  |
 
 Both logs rotate at 5 MiB and keep five older files, so each stays below 30 MiB. A summary holds the requests by endpoint and status, cache hits, distinct users, requests per user (maximum, mean, median), DING and SWU requests with failures and mean response times, and the distinct users per hour, day, week, and month.
 
@@ -96,6 +104,7 @@ Set `COMPOSE_PROFILES=public` in `.env` and run `docker compose up -d`. Use HTTP
 | `PUBLIC_WEB_TRUSTED_PROXIES` | Empty            | Comma-separated literal IP addresses of the immediate proxy peers. Required in proxy modes.                         |
 | `PUBLIC_WEB_SWU_BASE`        | Empty            | Empty uses SWU's public API. `off` turns SWU live times off.                                                        |
 | `PUBLIC_WEB_METRICS_SECONDS` | `900`            | Seconds between usage summaries in the log, from 10 to 86400.                                                       |
+| `PUBLIC_WEB_PROBE_SECONDS`   | `300`            | Seconds between DING and SWU availability checks, from 10 to 3600.                                                  |
 | `PUBLIC_WEB_DATA`            | `/data`          | Directory for the usage logs and client counts. `off`, or a directory that cannot be written, keeps them in memory. |
 
 For a native run outside Compose, set `PUBLIC_WEB_LISTEN` to the listening address and `PUBLIC_WEB_ROOT` to the directory containing the [built app](development.md#build-the-public-app). The defaults are `127.0.0.1:8090` and `/app`.

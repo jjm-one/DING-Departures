@@ -207,6 +207,7 @@ fn rotation_and_version_validation_use_versioned_snapshots() {
             })
             .collect(),
         requests: Default::default(),
+        sources: Default::default(),
     };
     snapshot.validate().unwrap();
     for (seconds, station) in [(0, 0), (19, 0), (20, 1), (39, 1), (40, 2), (60, 0)] {
