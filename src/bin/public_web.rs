@@ -246,7 +246,11 @@ struct Counters {
     pages: u64,
     files: u64,
     api: u64,
+    /// Requests refused for too many requests: all, and those for DING
+    /// data (departures, stop search) and for SWU data.
     limited: u64,
+    limited_ding: u64,
+    limited_swu: u64,
     /// Departure requests answered from cache because the stop was asked
     /// for within the last minute.
     throttled: u64,
@@ -258,10 +262,16 @@ struct Counters {
     ding_failures: u64,
     swu_requests: u64,
     swu_failures: u64,
+    /// DING's last response time and error.
     last_upstream_ms: Option<u64>,
     last_upstream_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
     last_error_at: Option<DateTime<Utc>>,
+    /// SWU's last response time and error.
+    swu_last_ms: Option<u64>,
+    swu_last_at: Option<DateTime<Utc>>,
+    swu_last_error: Option<String>,
+    swu_last_error_at: Option<DateTime<Utc>>,
 }
 
 struct Server {
@@ -497,7 +507,15 @@ async fn api_limit(
     lock(&server.counters).api += 1;
     let client = client_address(&server.proxy, peer, request.headers());
     if !admit(&server, client) {
-        lock(&server.counters).limited += 1;
+        let endpoint = request.uri().path().rsplit('/').next().unwrap_or_default();
+        let mut counters = lock(&server.counters);
+        counters.limited += 1;
+        match endpoint {
+            "departures" | "stops" => counters.limited_ding += 1,
+            "swu" => counters.limited_swu += 1,
+            _ => {}
+        }
+        drop(counters);
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, "5")],
@@ -608,11 +626,16 @@ enum Upstream {
 }
 
 impl Server {
-    fn note_failure(&self, message: &str) {
+    fn note_failure(&self, endpoint: Endpoint, message: &str) {
         let mut counters = lock(&self.counters);
         counters.upstream_failures += 1;
-        counters.last_error = Some(message.to_owned());
-        counters.last_error_at = Some(Utc::now());
+        if endpoint == Endpoint::Swu {
+            counters.swu_last_error = Some(message.to_owned());
+            counters.swu_last_error_at = Some(Utc::now());
+        } else {
+            counters.last_error = Some(message.to_owned());
+            counters.last_error_at = Some(Utc::now());
+        }
     }
 
     fn cache(&self, endpoint: Endpoint) -> &Mutex<Cache> {
@@ -751,8 +774,13 @@ impl Server {
             if result.is_err() {
                 *failures += 1;
             }
-            counters.last_upstream_ms = Some(elapsed);
-            counters.last_upstream_at = Some(Utc::now());
+            if endpoint == Endpoint::Swu {
+                counters.swu_last_ms = Some(elapsed);
+                counters.swu_last_at = Some(Utc::now());
+            } else {
+                counters.last_upstream_ms = Some(elapsed);
+                counters.last_upstream_at = Some(Utc::now());
+            }
         }
         lock(&self.usage).upstream(endpoint.source(), result.is_ok(), elapsed);
         match result {
@@ -789,7 +817,7 @@ impl Server {
                 let wait = deadline
                     .and_then(|until| until.checked_duration_since(Instant::now()))
                     .map_or(30, |left| left.as_secs() + 1);
-                self.note_failure(&message);
+                self.note_failure(endpoint, &message);
                 Upstream::Failed(message, wait)
             }
         }
@@ -1090,9 +1118,13 @@ fn usage_summary(usage: &ding_departures::usage::Usage) -> serde_json::Value {
 
 async fn status(State(server): State<Arc<Server>>) -> Response {
     let counters = serde_json::to_value(&*lock(&server.counters)).unwrap_or_default();
-    let backoff = lock(&server.backoff_until)
-        .and_then(|until| until.checked_duration_since(Instant::now()))
-        .map(|left| left.as_secs());
+    let left = |until: &Mutex<Option<Instant>>| {
+        lock(until)
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+            .map(|left| left.as_secs())
+    };
+    let backoff = left(&server.backoff_until);
+    let swu_backoff = left(&server.swu_backoff_until);
     let body = serde_json::json!({
         "api_version": ding_departures::http_api::VERSION_V1,
         "service": "public-web",
@@ -1105,6 +1137,10 @@ async fn status(State(server): State<Arc<Server>>) -> Response {
         "clients_tracked": lock(&server.clients).len(),
         "upstream_in_flight": UPSTREAM_PARALLEL - server.slots.available_permits(),
         "upstream_backoff_seconds": backoff,
+        "swu_backoff_seconds": swu_backoff,
+        "swu_enabled": server.swu_url.is_some(),
+        "swu_stops_known": lock(&server.swu_index).len(),
+        "cached_swu_stops": lock(&server.swu).entries.len(),
         "limits": {
             "departures_fresh_seconds": [60, 2 * 60, 5 * 60, 15 * 60],
             "stop_floor_seconds": STOP_FLOOR.as_secs(),

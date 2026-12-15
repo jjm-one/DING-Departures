@@ -39,12 +39,16 @@ pub struct StopState {
     pub swu: Vec<ding_departures::feed::swu::Passage>,
     /// SWU does not serve this stop: not asked again.
     pub no_swu: bool,
+    /// Why the last SWU request failed.
+    pub swu_error: Option<String>,
+    /// Departures that took SWU's time on the last board.
+    pub swu_matched: usize,
 }
 
 impl StopState {
     /// Lays SWU's live times over the board's DING departures.
-    pub fn sharpen(&self, board: &mut Board) {
-        ding_departures::feed::swu::merge(&mut board.departures, &self.swu);
+    pub fn sharpen(&mut self, board: &mut Board) {
+        self.swu_matched = ding_departures::feed::swu::merge(&mut board.departures, &self.swu);
     }
 }
 

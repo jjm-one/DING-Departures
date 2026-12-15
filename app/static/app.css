@@ -457,11 +457,44 @@ a {
 /* Board: it fills the window below the bar, upright on phones held upright.
    The app sizes the canvas to the area; the board names the stop itself. */
 .board-page {
+  width: min(1600px, calc(100% - 24px));
+  padding: max(10px, env(safe-area-inset-top)) 0 max(10px, env(safe-area-inset-bottom));
+}
+/* The board fills the screen but leaves the "more departures" bar in
+   view; the list opens below it and the page scrolls. */
+.board-screen {
   display: flex;
   flex-direction: column;
-  width: min(1600px, calc(100% - 24px));
-  height: 100dvh;
-  padding: max(10px, env(safe-area-inset-top)) 0 max(10px, env(safe-area-inset-bottom));
+  height: calc(100dvh - 76px - env(safe-area-inset-top));
+}
+.more-departures {
+  margin: 8px 0 14px;
+  border-top: 1px solid var(--line);
+}
+.more-departures > summary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  color: var(--quiet);
+  font-weight: 600;
+  list-style: none;
+  cursor: pointer;
+}
+.more-departures > summary::-webkit-details-marker {
+  display: none;
+}
+.more-departures > summary .icon {
+  transition: transform 0.25s var(--ease);
+}
+.more-departures[open] > summary .icon {
+  transform: rotate(180deg);
+}
+.more-departures .departures {
+  max-width: 760px;
+  margin: 0 auto;
+  animation: fade 0.3s var(--ease) both;
 }
 .board-page .bar {
   justify-content: space-between;

@@ -414,11 +414,26 @@ fn footer(language: Language) -> Element {
                 .child(icon(icons::DIAGNOSTICS))
                 .child(E::new("span").text(t(language, "Diagnose", "Diagnostics"))),
         )
-        .child(E::new("span").text(t(
-            language,
-            "Daten: DING · Einstellungen bleiben in diesem Browser",
-            "Data: DING · Settings stay in this browser",
-        )))
+        .child(
+            E::new("span")
+                .text(t(language, "Daten: ", "Data: "))
+                .child(
+                    E::new("a")
+                        .attr("href", "https://www.ding.eu/")
+                        .text("DING"),
+                )
+                .text(" & ")
+                .child(
+                    E::new("a")
+                        .attr("href", "https://echtzeit.swu.de/")
+                        .text("SWU"),
+                )
+                .text(t(
+                    language,
+                    " · Einstellungen bleiben in diesem Browser",
+                    " · Settings stay in this browser",
+                )),
+        )
         .child(credits())
         .into()
 }
@@ -454,6 +469,53 @@ pub fn board_text(app: &App) -> Element {
         })
         .unwrap_or_default();
     E::new("ul").children(rows).into()
+}
+
+/// How many departures the list below the board holds at most.
+const MORE_DEPARTURES: usize = 30;
+
+/// The departures after those the board shows, for the list below it.
+pub fn more_departures(app: &App) -> Vec<Element> {
+    let language = app.settings.language;
+    let Route::Board(id) = &app.route else {
+        return Vec::new();
+    };
+    let now = Utc::now();
+    let walk = app
+        .settings
+        .stop(id)
+        .and_then(SavedStop::effective_walk_minutes);
+    let shown = app.board.as_ref().map_or(0, |view| view.rows_shown());
+    let rows: Vec<Element> = app
+        .stops
+        .get(id)
+        .and_then(|state| state.board.as_ref())
+        .map(|board| board.as_shown(now))
+        .map(|board| {
+            board
+                .departures
+                .iter()
+                .filter(|row| row.effective() > now)
+                .filter(|row| !hidden(&board, row, now))
+                .skip(shown)
+                .take(MORE_DEPARTURES)
+                .map(|row| departure_item(language, row, walk, now))
+                .collect()
+        })
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return vec![
+            E::new("li")
+                .class("hint")
+                .text(t(
+                    language,
+                    "Keine weiteren Abfahrten bekannt.",
+                    "No further departures known.",
+                ))
+                .into(),
+        ];
+    }
+    rows
 }
 
 fn control(action: &str, path: &str, label: &str) -> E {
@@ -594,36 +656,54 @@ pub fn board(app: &App, id: &str) -> Element {
         .attr("aria-label", t(language, "Vollbild", "Full screen"))
         .attr("title", t(language, "Vollbild", "Full screen"))
         .child(icon(icons::FULLSCREEN));
+    let more = E::new("details")
+        .class("more-departures")
+        .child(
+            E::new("summary")
+                .child(E::new("span").text(t(language, "Weitere Abfahrten", "More departures")))
+                .child(icon(icons::DOWN)),
+        )
+        .child(
+            E::new("ul")
+                .class("departures")
+                .attr("id", "more-departures")
+                .children(more_departures(app)),
+        );
     E::new("main")
         .class("page board-page")
-        .child(bar(language, &stop.title(), true, Some(fullscreen.into())))
         .child(
             E::new("div")
-                .class("board-frame")
-                .attr("id", "board-frame")
+                .class("board-screen")
+                .child(bar(language, &stop.title(), true, Some(fullscreen.into())))
                 .child(
                     E::new("div")
-                        .class("board-area")
-                        .attr("id", "board-area")
+                        .class("board-frame")
+                        .attr("id", "board-frame")
                         .child(
-                            E::new("canvas")
-                                .attr("id", "board")
-                                .attr("width", "800")
-                                .attr("height", "480")
-                                .attr("role", "img")
-                                .attr(
-                                    "aria-label",
-                                    &format!(
-                                        "{} {}",
-                                        t(language, "Abfahrtstafel", "Departure board"),
-                                        stop.title()
-                                    ),
-                                )
-                                .attr("aria-describedby", "board-text"),
-                        ),
-                )
-                .child(notice_bar(language)),
+                            E::new("div")
+                                .class("board-area")
+                                .attr("id", "board-area")
+                                .child(
+                                    E::new("canvas")
+                                        .attr("id", "board")
+                                        .attr("width", "800")
+                                        .attr("height", "480")
+                                        .attr("role", "img")
+                                        .attr(
+                                            "aria-label",
+                                            &format!(
+                                                "{} {}",
+                                                t(language, "Abfahrtstafel", "Departure board"),
+                                                stop.title()
+                                            ),
+                                        )
+                                        .attr("aria-describedby", "board-text"),
+                                ),
+                        )
+                        .child(notice_bar(language)),
+                ),
         )
+        .child(more)
         .child(
             E::new("div")
                 .class("visually-hidden")
@@ -1363,6 +1443,60 @@ fn number(value: &Value) -> String {
     }
 }
 
+/// Whether SWU's times are available for a stop and how many rows use them.
+fn swu_row(
+    language: Language,
+    stop: &SavedStop,
+    state: &crate::data::StopState,
+    departures: usize,
+) -> (String, String, bool) {
+    let name = t(language, "SWU-Echtzeit", "SWU live times").to_owned();
+    let served = stop.id.starts_with("de:08421:") || stop.id.starts_with("de:09775:");
+    if !served || state.no_swu {
+        let text = t(
+            language,
+            "nicht verfügbar (keine SWU-Haltestelle)",
+            "not available (not an SWU stop)",
+        );
+        return (name, text.into(), false);
+    }
+    if let Some(error) = &state.swu_error {
+        return (
+            name,
+            format!("{}: {error}", t(language, "nicht verwendet", "not used")),
+            true,
+        );
+    }
+    if state.swu.is_empty() {
+        let text = t(language, "noch keine Daten", "no data yet");
+        return (name, text.into(), false);
+    }
+    let text = if state.swu_matched > 0 {
+        format!(
+            "{} · {} / {departures} {}",
+            t(language, "verwendet", "in use"),
+            state.swu_matched,
+            t(
+                language,
+                "Abfahrten mit SWU-Zeit",
+                "departures with SWU time"
+            )
+        )
+    } else {
+        format!(
+            "{} · {} {}",
+            t(language, "verfügbar", "available"),
+            state.swu.len(),
+            t(
+                language,
+                "SWU-Abfahrten, keine passt gerade",
+                "SWU departures, none matches now"
+            )
+        )
+    };
+    (name, text, false)
+}
+
 /// The diagnostics' sections.
 pub fn debug_sections(app: &App) -> Vec<Element> {
     let language = app.settings.language;
@@ -1429,6 +1563,14 @@ pub fn debug_sections(app: &App) -> Vec<Element> {
                 t(language, "Gewählte Haltestellen", "Chosen stops"),
                 format!("{} / {MAX_STOPS}", app.settings.stops.len()),
             ),
+            row(
+                t(
+                    language,
+                    "Eigene Client-ID (anonym)",
+                    "Own client ID (anonymous)",
+                ),
+                crate::api::client_id(),
+            ),
         ],
     )];
     let timings = app
@@ -1493,6 +1635,8 @@ pub fn debug_sections(app: &App) -> Vec<Element> {
         (Some(status), None) => {
             let counters = &status["counters"];
             let backoff = status["upstream_backoff_seconds"].as_u64();
+            let swu_backoff = status["swu_backoff_seconds"].as_u64();
+            let swu_on = status["swu_enabled"].as_bool().unwrap_or(false);
             vec![
                 row(
                     t(language, "Version", "Version"),
@@ -1543,15 +1687,48 @@ pub fn debug_sections(app: &App) -> Vec<Element> {
                     backoff.is_some(),
                 ),
                 row(
+                    t(language, "SWU-Echtzeit", "SWU live times"),
+                    if swu_on {
+                        format!(
+                            "{} · {} {}",
+                            t(language, "an", "on"),
+                            number(&status["swu_stops_known"]),
+                            t(language, "SWU-Haltestellen bekannt", "SWU stops known")
+                        )
+                    } else {
+                        t(language, "aus", "off").into()
+                    },
+                ),
+                row(
+                    t(language, "Letzte SWU-Antwortzeit", "Last SWU response time"),
+                    counters["swu_last_ms"]
+                        .as_u64()
+                        .map_or("–".into(), |ms| format!("{ms} ms")),
+                ),
+                (
+                    t(language, "Letzter SWU-Fehler", "Last SWU error").into(),
+                    counters["swu_last_error"]
+                        .as_str()
+                        .unwrap_or("–")
+                        .to_owned(),
+                    counters["swu_last_error"].is_string(),
+                ),
+                (
+                    t(language, "Pause auf SWUs Wunsch", "Pause SWU asked for").into(),
+                    swu_backoff.map_or("–".into(), |seconds| format!("{seconds} s")),
+                    swu_backoff.is_some(),
+                ),
+                row(
                     t(
                         language,
-                        "Zwischengespeichert: Haltestellen / Suchen",
-                        "Cached: stops / searches",
+                        "Zwischengespeichert: Haltestellen / Suchen / SWU",
+                        "Cached: stops / searches / SWU",
                     ),
                     format!(
-                        "{} / {}",
+                        "{} / {} / {}",
                         number(&status["cached_stops"]),
-                        number(&status["cached_searches"])
+                        number(&status["cached_searches"]),
+                        number(&status["cached_swu_stops"])
                     ),
                 ),
                 row(
@@ -1582,10 +1759,15 @@ pub fn debug_sections(app: &App) -> Vec<Element> {
                 row(
                     t(
                         language,
-                        "Wegen zu vieler Anfragen abgewiesen",
-                        "Refused for too many requests",
+                        "Wegen zu vieler Anfragen abgewiesen: gesamt / DING / SWU",
+                        "Refused for too many requests: all / DING / SWU",
                     ),
-                    number(&counters["limited"]),
+                    format!(
+                        "{} / {} / {}",
+                        number(&counters["limited"]),
+                        number(&counters["limited_ding"]),
+                        number(&counters["limited_swu"])
+                    ),
                 ),
             ]
         }
@@ -1735,6 +1917,12 @@ pub fn debug_sections(app: &App) -> Vec<Element> {
                     board.map_or("–".into(), |board| {
                         format!("{} / {}", board.departures.len(), board.notices.len())
                     }),
+                ),
+                swu_row(
+                    language,
+                    stop,
+                    &state,
+                    board.map_or(0, |board| board.departures.len()),
                 ),
                 row(
                     t(language, "Nächste Anfrage", "Next request"),

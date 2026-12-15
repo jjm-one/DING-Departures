@@ -244,6 +244,13 @@ impl BoardView {
         }
     }
 
+    /// How many departure rows the board shows.
+    pub fn rows_shown(&self) -> usize {
+        self.shown
+            .as_ref()
+            .map_or(0, |shown| shown.layout.rows.len())
+    }
+
     /// The notice page shown and the number of pages.
     pub fn pages(&self) -> (usize, usize) {
         self.shown

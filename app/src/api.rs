@@ -15,13 +15,18 @@ use web_sys::{AbortSignal, Headers, Request, RequestInit, Response};
 const CLIENT_KEY: &str = "ding-client-id";
 
 thread_local! {
-    static CLIENT_ID: String = client_id();
+    static CLIENT_ID: String = make_client_id();
+}
+
+/// This browser's anonymous ID, as sent to the relay.
+pub fn client_id() -> String {
+    CLIENT_ID.with(Clone::clone)
 }
 
 /// This browser's random, anonymous ID: made once, kept in local storage,
 /// and sent with every request so the relay can count distinct users. It
 /// says nothing about the person.
-fn client_id() -> String {
+fn make_client_id() -> String {
     let storage = window().local_storage().ok().flatten();
     if let Some(id) = storage
         .as_ref()

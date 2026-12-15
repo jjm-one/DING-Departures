@@ -42,6 +42,10 @@ The service worker caches the app shell and assets for offline use. Departure an
 
 The [API versioning guide](api.md) describes the version header and compatibility rules.
 
+Below the board, **More departures** opens a list of the next departures after those on the board, up to 30.
+
+The diagnostics page shows this browser's anonymous client ID, per stop whether SWU times are available and how many departures use them, and the relay's DING and SWU response times, last errors, requested pauses, and requests refused for too many requests.
+
 ### SWU live times
 
 For stops in Ulm (`de:08421:…`) and Neu-Ulm (`de:09775:…`), the app also asks `/api/v1/swu` and lays SWU's actual departure times over DING's predictions. A row takes SWU's time when line, scheduled time, and platform match. Cancellations and other operators' services keep DING's data. Without SWU, the app shows DING's times.

@@ -334,6 +334,9 @@ fn update() {
                 if let Some(table) = by_id("board-text") {
                     dom::replace(&table, [pages::board_text(app)]);
                 }
+                if let Some(list) = by_id("more-departures") {
+                    dom::replace(&list, pages::more_departures(app));
+                }
             }
             Route::Debug if elapsed > 5_000.0 => {
                 if let Some(content) = by_id("debug") {
@@ -543,12 +546,21 @@ fn fetch_departures(id: String) {
                 // Older SWU times are not laid over current DING times.
                 Some(Ok(answer)) if !answer.stale => {
                     state.swu = feed::swu::passages(&answer.json, &id);
+                    state.swu_error = None;
+                }
+                Some(Ok(_)) => {
+                    state.swu.clear();
+                    state.swu_error = Some("older SWU answer, not used".into());
                 }
                 Some(Err(failure)) if failure.status == Some(404) => {
                     state.no_swu = true;
                     state.swu.clear();
+                    state.swu_error = None;
                 }
-                Some(_) => state.swu.clear(),
+                Some(Err(failure)) => {
+                    state.swu.clear();
+                    state.swu_error = Some(failure.message);
+                }
                 None => {}
             }
             match result {
