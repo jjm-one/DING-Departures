@@ -34,6 +34,13 @@
           "maximum": 120,
           "default": null,
           "description": "Minutes before leaving when the walking figure begins, for all stops. Null: the first stop's deprecated leave_in.walk_lead_minutes, else 10."
+        },
+        "run_minutes": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 10,
+          "default": null,
+          "description": "Minutes the board shows RUN after the time to leave, before \"too late\", for all stops. 0 goes straight to \"too late\". Null: 1."
         }
       }
     },

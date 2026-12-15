@@ -306,6 +306,7 @@ impl BoardView {
                 &board.name,
                 board.walk_minutes,
                 board.walk_lead_minutes,
+                board.run_minutes,
                 board.too_late,
                 board.departures.len(),
             )

@@ -88,24 +88,26 @@ enum Walk {
     Countdown(i64),
     /// The last minute before leaving.
     Now,
-    /// The first minute after it.
+    /// The first minutes after it (`run_minutes`, usually one).
     Run,
     Late,
 }
 
 /// Leaving at 14:30 shows "2 min" from 14:27, "1 min" from 14:28, NOW from
-/// 14:29, RUN from 14:30 and "too late" from 14:31 until the departure has
-/// gone: each state lasts a whole minute and changes on the minute.
-fn walk_state(departure: &Departure, now: Time, minutes: u16) -> Option<Walk> {
+/// 14:29, RUN from 14:30 for `run` minutes (by default until 14:31), and
+/// "too late" after that until the departure has gone. States change on the
+/// minute; with `run` 0 NOW turns straight into "too late".
+fn walk_state(departure: &Departure, now: Time, minutes: u16, run: u16) -> Option<Walk> {
     if departure.cancelled {
         return None;
     }
     let left =
         (departure.effective() - TimeDelta::minutes(i64::from(minutes)) - now).num_milliseconds();
+    let run = i64::from(run) * 60_000;
     Some(match left {
         60_001.. => Walk::Countdown((left + 59_999) / 60_000 - 1),
         1..=60_000 => Walk::Now,
-        -59_999..=0 => Walk::Run,
+        _ if left > -run => Walk::Run,
         _ => Walk::Late,
     })
 }
@@ -116,9 +118,9 @@ fn sitting(row: &Departure, now: Time, walk_minutes: u16, lead_minutes: u16) -> 
 }
 
 /// Whether `departure` reads "too late" at `now`: the leave time, `minutes`
-/// before it, passed more than a minute ago, and it has not gone yet.
-pub fn too_late(departure: &Departure, now: Time, minutes: u16) -> bool {
-    departure.effective() > now && walk_state(departure, now, minutes) == Some(Walk::Late)
+/// before it, passed more than `run` minutes ago, and it has not gone yet.
+pub fn too_late(departure: &Departure, now: Time, minutes: u16, run: u16) -> bool {
+    departure.effective() > now && walk_state(departure, now, minutes, run) == Some(Walk::Late)
 }
 
 /// A hash of everything visible at `now`, so the web service can tell clients the frame has not changed.
@@ -142,7 +144,7 @@ pub fn key(data: Option<&Snapshot>, now: Time, pinned: Option<usize>) -> u64 {
                 board
                     .walk_minutes
                     .and_then(|minutes| {
-                        walk_state(row, now, minutes).map(|state| {
+                        walk_state(row, now, minutes, board.run_minutes).map(|state| {
                             (state, sitting(row, now, minutes, board.walk_lead_minutes))
                         })
                     })
@@ -737,11 +739,14 @@ pub fn render_layout(
             .then_some(board.walk_minutes)
             .flatten()
     });
+    let run = board.map_or(crate::config::DEFAULT_RUN_MINUTES, |board| {
+        board.run_minutes
+    });
     let rows: Vec<&Departure> = board
         .into_iter()
         .flat_map(|board| &board.departures)
         .filter(|row| row.effective() > now)
-        .filter(|row| removes.is_none_or(|minutes| !too_late(row, now, minutes)))
+        .filter(|row| removes.is_none_or(|minutes| !too_late(row, now, minutes, run)))
         .collect();
     let mut visible = 0;
     for (index, row) in rows.into_iter().take(slots as usize).enumerate() {
@@ -770,7 +775,7 @@ pub fn render_layout(
         if let Some((state, minutes)) = board
             .filter(|board| now < board.stale_at)
             .and_then(|board| board.walk_minutes)
-            .and_then(|minutes| Some((walk_state(row, now, minutes)?, minutes)))
+            .and_then(|minutes| Some((walk_state(row, now, minutes, run)?, minutes)))
         {
             // Calm: the time to leave, which stays right between refreshes.
             let leave_at = (options.calm && matches!(state, Walk::Countdown(_)))
@@ -1315,7 +1320,7 @@ mod tests {
             predicted_at: None,
             cancelled: false,
         };
-        let state = |time| walk_state(&depart, at(time), 5).unwrap();
+        let state = |time| walk_state(&depart, at(time), 5, 1).unwrap();
         for (time, expected) in [
             ("14:20:00", Walk::Countdown(9)),
             ("14:26:59", Walk::Countdown(3)),
@@ -1334,9 +1339,14 @@ mod tests {
         }
         let cancelled = Departure {
             cancelled: true,
-            ..depart
+            ..depart.clone()
         };
-        assert!(walk_state(&cancelled, at("14:29:00"), 5).is_none());
+        assert!(walk_state(&cancelled, at("14:29:00"), 5, 1).is_none());
+        // A longer run: RUN until 14:33, then too late; none: straight on.
+        let long = |time| walk_state(&depart, at(time), 5, 3).unwrap();
+        assert_eq!(long("14:32:59"), Walk::Run);
+        assert_eq!(long("14:33:00"), Walk::Late);
+        assert_eq!(walk_state(&depart, at("14:30:00"), 5, 0), Some(Walk::Late));
     }
 
     #[test]
@@ -1393,6 +1403,7 @@ mod tests {
                 name: "Ulm".into(),
                 walk_minutes: walk,
                 walk_lead_minutes: crate::config::DEFAULT_WALK_LEAD_MINUTES,
+                run_minutes: crate::config::DEFAULT_RUN_MINUTES,
                 too_late: Default::default(),
                 source: Source::Ding,
                 stale_at: now + TimeDelta::minutes(5),

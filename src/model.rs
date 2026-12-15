@@ -136,6 +136,9 @@ pub struct Board {
     /// Minutes before leaving when the walking figure starts.
     #[serde(default = "crate::config::default_walk_lead_minutes")]
     pub walk_lead_minutes: u16,
+    /// Minutes the board shows "run" after the time to leave.
+    #[serde(default = "crate::config::default_run_minutes")]
+    pub run_minutes: u16,
     /// Whether departures that read "too late" leave the board early.
     pub too_late: crate::config::TooLate,
     /// Where the departures come from.
@@ -386,6 +389,7 @@ mod tests {
             name: "Ulm".into(),
             walk_minutes: None,
             walk_lead_minutes: crate::config::DEFAULT_WALK_LEAD_MINUTES,
+            run_minutes: crate::config::DEFAULT_RUN_MINUTES,
             too_late: Default::default(),
             source: Source::Ding,
             stale_at: at(1),
@@ -432,6 +436,7 @@ mod tests {
                 name: "Ulm".into(),
                 walk_minutes: None,
                 walk_lead_minutes: crate::config::DEFAULT_WALK_LEAD_MINUTES,
+                run_minutes: crate::config::DEFAULT_RUN_MINUTES,
                 too_late: Default::default(),
                 source: Source::Ding,
                 stale_at: start,

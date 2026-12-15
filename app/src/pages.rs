@@ -93,7 +93,7 @@ fn hidden(board: &Board, row: &Departure, now: Time) -> bool {
         && now < board.stale_at
         && board
             .walk_minutes
-            .is_some_and(|walk| matches!(leave(row, now, walk), Leave::Late))
+            .is_some_and(|walk| matches!(leave(row, now, walk, board.run_minutes), Leave::Late))
 }
 
 /// How a row reads in the "leave" column.
@@ -105,18 +105,24 @@ enum Leave {
 }
 
 /// As on the board: the minute count reaches 1, then "now" for the last
-/// minute before leaving, "run" for the first after, then "too late".
-fn leave(row: &Departure, now: Time, walk: u16) -> Leave {
+/// minute before leaving, "run" for the `run` minutes after, then "too late".
+fn leave(row: &Departure, now: Time, walk: u16, run: u16) -> Leave {
     let left = (row.effective() - TimeDelta::minutes(i64::from(walk)) - now).num_seconds();
     match left {
         61.. => Leave::In((left + 59) / 60 - 1),
         1..=60 => Leave::Now,
-        -59..=0 => Leave::Run,
+        _ if left > -60 * i64::from(run) => Leave::Run,
         _ => Leave::Late,
     }
 }
 
-fn departure_item(language: Language, row: &Departure, walk: Option<u16>, now: Time) -> Element {
+fn departure_item(
+    language: Language,
+    row: &Departure,
+    walk: Option<u16>,
+    run: u16,
+    now: Time,
+) -> Element {
     // Rounded like the board: early running reads at least "−1".
     let delay = row.delay_minutes();
     let (label, class) = if row.cancelled {
@@ -126,7 +132,7 @@ fn departure_item(language: Language, row: &Departure, walk: Option<u16>, now: T
         )
     } else {
         match walk {
-            Some(walk) => match leave(row, now, walk) {
+            Some(walk) => match leave(row, now, walk, run) {
                 Leave::In(minutes @ 1..=2) => (
                     format!("{} {minutes} min", t(language, "Los in", "Leave in")),
                     "when urgent",
@@ -154,7 +160,7 @@ fn departure_item(language: Language, row: &Departure, walk: Option<u16>, now: T
     // The row's state, for its background: soon, now, run or late.
     let state = match walk
         .filter(|_| !row.cancelled)
-        .map(|walk| leave(row, now, walk))
+        .map(|walk| leave(row, now, walk, run))
     {
         Some(Leave::In(1..=2)) => "soon",
         Some(Leave::Now) => "now",
@@ -271,7 +277,15 @@ fn card(app: &App, stop: &SavedStop, index: usize) -> Element {
                 .filter(|row| row.effective() > now)
                 .filter(|row| !hidden(board, row, now))
                 .take(4)
-                .map(|row| departure_item(language, row, stop.effective_walk_minutes(), now))
+                .map(|row| {
+                    departure_item(
+                        language,
+                        row,
+                        stop.effective_walk_minutes(),
+                        board.run_minutes,
+                        now,
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -464,7 +478,7 @@ pub fn board_text(app: &App) -> Element {
                 .filter(|row| row.effective() > now)
                 .filter(|row| !hidden(&board, row, now))
                 .take(8)
-                .map(|row| departure_item(language, row, walk, now))
+                .map(|row| departure_item(language, row, walk, board.run_minutes, now))
                 .collect()
         })
         .unwrap_or_default();
@@ -499,7 +513,7 @@ pub fn more_departures(app: &App) -> Vec<Element> {
                 .filter(|row| !hidden(&board, row, now))
                 .skip(shown)
                 .take(MORE_DEPARTURES)
-                .map(|row| departure_item(language, row, walk, now))
+                .map(|row| departure_item(language, row, walk, board.run_minutes, now))
                 .collect()
         })
         .unwrap_or_default();
@@ -743,6 +757,37 @@ fn walk_input(language: Language, id: &str, value: Option<u16>, attribute: &str)
         .child(icon(icons::WALK))
         .child(input)
         .child(E::new("span").text("min"))
+        .into()
+}
+
+/// How long the board shows "run" after the time to leave, for all stops.
+fn run_field(language: Language, minutes: u16) -> Element {
+    E::new("label")
+        .class("field")
+        .child(
+            E::new("span")
+                .class("field-text")
+                .child(E::new("span").text(t(language, "„Renn“ anzeigen", "Show \u{201c}run\u{201d}")))
+                .child(E::new("small").text(t(
+                    language,
+                    "So viele Minuten nach der Losgeh-Zeit, danach „zu knapp“. 0: gleich „zu knapp“. Gilt für alle Haltestellen.",
+                    "This many minutes after the time to leave, then \u{201c}too late\u{201d}. 0: straight to \u{201c}too late\u{201d}. Applies to all stops.",
+                ))),
+        )
+        .child(
+            E::new("span")
+                .class("walk-input")
+                .child(
+                    E::new("input")
+                        .attr("type", "number")
+                        .attr("inputmode", "numeric")
+                        .attr("min", "0")
+                        .attr("max", &ding_departures::config::MAX_RUN_MINUTES.to_string())
+                        .attr("id", "run-minutes")
+                        .attr("value", &minutes.to_string()),
+                )
+                .child(E::new("span").text("min")),
+        )
         .into()
 }
 
@@ -1365,6 +1410,7 @@ pub fn settings(app: &App) -> Element {
                         .child(animations),
                 )
                 .child(walk_lead_field(language, app.settings.walk_lead()))
+                .child(run_field(language, app.settings.run()))
                 .maybe(app.reduced_motion.then(|| {
                     E::new("p")
                         .class("hint")

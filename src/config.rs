@@ -101,6 +101,10 @@ pub struct Display {
     /// all stops. Unset: the first stop's former `leave_in.walk_lead_minutes`,
     /// else 10.
     pub walk_lead_minutes: Option<u16>,
+    /// Minutes the board shows "run" after the time to leave, before "too
+    /// late", for all stops; 0 to go from "now" straight to "too late".
+    /// Unset: 1.
+    pub run_minutes: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -133,6 +137,7 @@ impl Default for Display {
             rotation_seconds: 20,
             panel: PanelSettings::default(),
             walk_lead_minutes: None,
+            run_minutes: None,
         }
     }
 }
@@ -157,12 +162,25 @@ pub struct Station {
     /// filled in when the file is read.
     #[serde(skip)]
     pub walk_lead: u16,
+    /// The board-wide "run" length (`display.run_minutes`), filled in when
+    /// the file is read.
+    #[serde(skip)]
+    pub run: u16,
 }
 
 /// Default minutes before the time to leave when the walking figure begins.
 pub const DEFAULT_WALK_LEAD_MINUTES: u16 = 10;
 /// Largest configurable walking-figure lead time, in minutes.
 pub const MAX_WALK_LEAD_MINUTES: u16 = 120;
+/// Default minutes the board shows "run" after the time to leave.
+pub const DEFAULT_RUN_MINUTES: u16 = 1;
+/// Longest "run" state, in minutes.
+pub const MAX_RUN_MINUTES: u16 = 10;
+
+/// Serde default for the "run" state's length.
+pub fn default_run_minutes() -> u16 {
+    DEFAULT_RUN_MINUTES
+}
 
 /// Walking time and display options for the optional "Leave in" feature.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -215,6 +233,11 @@ impl Station {
     /// board-wide setting.
     pub fn walk_lead_minutes(&self) -> u16 {
         self.walk_lead
+    }
+
+    /// Minutes the board shows "run" after the time to leave.
+    pub fn run_minutes(&self) -> u16 {
+        self.run
     }
 
     /// Early-removal policy for this stop's departures.
@@ -375,8 +398,14 @@ impl Settings {
             walk_lead <= MAX_WALK_LEAD_MINUTES,
             "display.walk_lead_minutes must be at most {MAX_WALK_LEAD_MINUTES}"
         );
+        let run = settings.display.run_minutes.unwrap_or(DEFAULT_RUN_MINUTES);
+        ensure!(
+            run <= MAX_RUN_MINUTES,
+            "display.run_minutes must be at most {MAX_RUN_MINUTES}"
+        );
         for station in &mut settings.stations {
             station.walk_lead = walk_lead;
+            station.run = run;
         }
         Ok(settings)
     }
@@ -404,6 +433,30 @@ mod tests {
         assert_eq!(config.stations[0].effective_walk_minutes(), None);
         assert_eq!(config.stations[1].effective_walk_minutes(), Some(0));
         assert_eq!(config.stations[2].effective_walk_minutes(), None);
+    }
+
+    #[test]
+    fn the_run_state_length_is_board_wide_and_optional() {
+        let parse = |display: &str| {
+            Settings::parse(
+                format!(
+                    r#"{{"schema":"ding-departures.stations","version":1,"display":{{{display}}},
+                    "stations":[{{"id":"de:1:1"}},{{"id":"de:1:2"}}]}}"#
+                )
+                .as_bytes(),
+            )
+        };
+        let runs = |config: Settings| {
+            config
+                .stations
+                .iter()
+                .map(Station::run_minutes)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(runs(parse("").unwrap()), [1, 1]);
+        assert_eq!(runs(parse(r#""run_minutes":3"#).unwrap()), [3, 3]);
+        assert_eq!(runs(parse(r#""run_minutes":0"#).unwrap()), [0, 0]);
+        assert!(parse(r#""run_minutes":11"#).is_err());
     }
 
     #[test]

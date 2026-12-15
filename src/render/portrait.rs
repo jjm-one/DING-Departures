@@ -405,11 +405,14 @@ pub fn render_portrait(
             .then_some(board.walk_minutes)
             .flatten()
     });
+    let run = board.map_or(crate::config::DEFAULT_RUN_MINUTES, |board| {
+        board.run_minutes
+    });
     let rows: Vec<&Departure> = board
         .into_iter()
         .flat_map(|board| &board.departures)
         .filter(|row| row.effective() > now)
-        .filter(|row| removes.is_none_or(|minutes| !too_late(row, now, minutes)))
+        .filter(|row| removes.is_none_or(|minutes| !too_late(row, now, minutes, run)))
         .take(slots as usize)
         .collect();
     for (index, row) in rows.iter().enumerate() {
@@ -442,7 +445,7 @@ pub fn render_portrait(
         if let Some((state, minutes)) = board
             .filter(|board| now < board.stale_at)
             .and_then(|board| board.walk_minutes)
-            .and_then(|minutes| Some((walk_state(row, now, minutes)?, minutes)))
+            .and_then(|minutes| Some((walk_state(row, now, minutes, run)?, minutes)))
         {
             placed.urgency = match state {
                 Walk::Countdown(1..=2) => Some(Urgency::Soon),

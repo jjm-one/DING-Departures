@@ -17,7 +17,7 @@ Open **Services and directions** under a saved stop. Select a service to show al
 
 ### Choose walking guidance
 
-Tap a saved stop to open its settings. Enter a walking time and enable **Show “leave in”**. Under **Display**, **Walking figure** sets how many minutes before leaving the seated figure switches to walking, for all stops. Disable the switch to retain the saved time and show departures without walking cues. With guidance enabled, **Hide “too late”** controls early removal of departures you can no longer reach.
+Tap a saved stop to open its settings. Enter a walking time and enable **Show “leave in”**. Under **Display**, **Walking figure** sets how many minutes before leaving the seated figure switches to walking, for all stops, and **Show “run”** sets how many minutes after the time to leave the board shows RUN before “too late” (default 1, 0 skips it). Disable the switch to retain the saved time and show departures without walking cues. With guidance enabled, **Hide “too late”** controls early removal of departures you can no longer reach.
 
 ### Navigate the board
 

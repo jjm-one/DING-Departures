@@ -79,6 +79,7 @@ fn offline(
             .to_owned(),
         walk_minutes: walk,
         walk_lead_minutes: station.walk_lead_minutes(),
+        run_minutes: station.run_minutes(),
         too_late: station.too_late(),
         source: if schedule.is_some() {
             Source::Timetable
@@ -376,6 +377,7 @@ fn main() -> Result<()> {
                         name: station.title(live.name.as_deref()).to_owned(),
                         walk_minutes: walk,
                         walk_lead_minutes: station.walk_lead_minutes(),
+                        run_minutes: station.run_minutes(),
                         too_late: station.too_late(),
                         source: Source::Ding,
                         stale_at: now + TimeDelta::seconds((interval + 60) as i64),

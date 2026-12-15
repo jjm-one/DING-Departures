@@ -15,7 +15,7 @@ Live departures show whether the service is on time (`pünktlich`), late (`+n mi
 
 ## Walking guidance
 
-For a target walking time of 14:30, the board shows two minutes from 14:27, one minute from 14:28, **JETZT** from 14:29, **RENN** from 14:30, and **zu knapp** from 14:31. A red outline marks the urgency interval. The local board and panel use the station's `leave_in.too_late` policy to determine when an unreachable departure leaves the board.
+For a target walking time of 14:30, the board shows two minutes from 14:27, one minute from 14:28, **JETZT** from 14:29, **RENN** from 14:30, and **zu knapp** from 14:31. RENN lasts one minute by default; `display.run_minutes` (local) or **Show “run”** (public app) changes it, and 0 skips it. A red outline marks the urgency interval. The local board and panel use the station's `leave_in.too_late` policy to determine when an unreachable departure leaves the board.
 
 The panel uses a calm layout at slower [refresh rates](hardware.md#refresh-pace). It omits the clock and shows the time to leave, such as **Los um 14:30**. The public app can [animate walking cues and transitions](public-web.md#animations-and-offline-use).
 

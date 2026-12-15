@@ -93,6 +93,9 @@ pub struct Settings {
     pub animations: bool,
     /// Minutes before leaving when the walking figure starts, for all stops.
     pub walk_lead_minutes: Option<u16>,
+    /// Minutes the board shows "run" after the time to leave, for all stops.
+    #[serde(default)]
+    pub run_minutes: Option<u16>,
     /// Stops in the order shown.
     pub stops: Vec<SavedStop>,
 }
@@ -104,6 +107,7 @@ impl Default for Settings {
             language: Language::De,
             animations: true,
             walk_lead_minutes: None,
+            run_minutes: None,
             stops: Vec::new(),
         }
     }
@@ -163,6 +167,18 @@ impl Settings {
     pub fn walk_lead(&self) -> u16 {
         self.walk_lead_minutes
             .unwrap_or(ding_departures::config::DEFAULT_WALK_LEAD_MINUTES)
+    }
+
+    /// Minutes the board shows "run" after the time to leave.
+    pub fn run(&self) -> u16 {
+        self.run_minutes
+            .unwrap_or(ding_departures::config::DEFAULT_RUN_MINUTES)
+            .min(ding_departures::config::MAX_RUN_MINUTES)
+    }
+
+    /// Sets the "run" length for all stops.
+    pub fn set_run(&mut self, minutes: u16) {
+        self.run_minutes = Some(minutes.min(ding_departures::config::MAX_RUN_MINUTES));
     }
 
     /// Sets the walking-figure lead for all stops.
@@ -292,6 +308,13 @@ mod tests {
             Settings::default().walk_lead(),
             ding_departures::config::DEFAULT_WALK_LEAD_MINUTES
         );
+        // The "run" length: one minute unless set, and saved globally.
+        assert_eq!(settings.run(), 1);
+        settings.set_run(3);
+        let reloaded = Settings::parse(&settings.to_json(), Language::De);
+        assert_eq!(reloaded.run(), 3);
+        settings.set_run(99);
+        assert_eq!(settings.run(), ding_departures::config::MAX_RUN_MINUTES);
     }
 
     #[test]

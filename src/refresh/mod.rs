@@ -66,7 +66,7 @@ pub fn late_rows(board: &Board, now: Time) -> Vec<RowId> {
         Some(minutes) if now < board.stale_at && board.too_late == TooLate::Remove => board
             .departures
             .iter()
-            .filter(|row| render::too_late(row, now, minutes))
+            .filter(|row| render::too_late(row, now, minutes, board.run_minutes))
             .map(|row| row_id(&board.id, row))
             .collect(),
         _ => Vec::new(),
@@ -191,6 +191,7 @@ pub(crate) fn sample(now: Time, minutes: &[i64]) -> Snapshot {
             name: "Ulm".into(),
             walk_minutes: Some(5),
             walk_lead_minutes: crate::config::DEFAULT_WALK_LEAD_MINUTES,
+            run_minutes: crate::config::DEFAULT_RUN_MINUTES,
             too_late: Default::default(),
             source: Source::Ding,
             stale_at: now + chrono::TimeDelta::hours(1),
@@ -242,6 +243,7 @@ mod tests {
                 name: "Ulm".into(),
                 walk_minutes: Some(5),
                 walk_lead_minutes: crate::config::DEFAULT_WALK_LEAD_MINUTES,
+                run_minutes: crate::config::DEFAULT_RUN_MINUTES,
                 too_late: Default::default(),
                 source: Source::Ding,
                 stale_at: now + chrono::TimeDelta::hours(1),
@@ -304,6 +306,7 @@ mod tests {
             name: "Ulm".into(),
             walk_minutes: Some(5),
             walk_lead_minutes: crate::config::DEFAULT_WALK_LEAD_MINUTES,
+            run_minutes: crate::config::DEFAULT_RUN_MINUTES,
             too_late: Default::default(),
             source: Source::Ding,
             stale_at: now + chrono::TimeDelta::hours(1),

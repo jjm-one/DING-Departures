@@ -195,6 +195,7 @@ fn rotation_and_version_validation_use_versioned_snapshots() {
                 name: id.to_string(),
                 walk_minutes: None,
                 walk_lead_minutes: ding_departures::config::DEFAULT_WALK_LEAD_MINUTES,
+                run_minutes: ding_departures::config::DEFAULT_RUN_MINUTES,
                 too_late: Default::default(),
                 source: Source::Unavailable,
                 stale_at: start,

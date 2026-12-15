@@ -39,6 +39,7 @@ Add an optional `display` object at the top level of `stations.json`.
 | `panel.switch_seconds` | Omitted    | Seconds between automatic stop changes on the panel, from 30 to 86400.                                                  |
 | `panel.sort`           | `true`     | Shows reordered departures on the next panel refresh. Set to `false` to keep rows in place until the next full refresh. |
 | `walk_lead_minutes`    | `10`       | Minutes before leaving when the seated figure starts walking, from 0 to 120. Applies to all stops.                      |
+| `run_minutes`          | `1`        | Optional. Minutes the board shows RUN after the time to leave, from 0 to 10, before “too late”. 0 skips RUN. All stops. |
 
 Older files may still set `leave_in.walk_lead_minutes` per stop. It is read only when `display.walk_lead_minutes` is missing, and the first stop's value then applies to all stops.
 

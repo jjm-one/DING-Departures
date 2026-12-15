@@ -312,6 +312,7 @@ mod tests {
                 name: "Ulm".into(),
                 walk_minutes: None,
                 walk_lead_minutes: crate::config::DEFAULT_WALK_LEAD_MINUTES,
+                run_minutes: crate::config::DEFAULT_RUN_MINUTES,
                 too_late: Default::default(),
                 source: Source::Ding,
                 stale_at: now + TimeDelta::minutes(5),

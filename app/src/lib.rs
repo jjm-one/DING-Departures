@@ -172,6 +172,7 @@ impl App {
             {
                 board.walk_minutes = stop.effective_walk_minutes();
                 board.walk_lead_minutes = self.settings.walk_lead();
+                board.run_minutes = self.settings.run();
                 board.too_late = stop.too_late;
                 board.name = stop.title();
             }
@@ -533,6 +534,7 @@ fn fetch_departures(id: String) {
         let now = Utc::now();
         with(|app| {
             let walk_lead = app.settings.walk_lead();
+            let run = app.settings.run();
             let Some(stop) = app.settings.stop(&id) else {
                 return;
             };
@@ -566,7 +568,7 @@ fn fetch_departures(id: String) {
             match result {
                 Ok(answer) => {
                     let fetched_at = answer.fetched_at.unwrap_or(now);
-                    match data::board(stop, walk_lead, &answer.json, fetched_at, now) {
+                    match data::board(stop, walk_lead, run, &answer.json, fetched_at, now) {
                         Ok(mut board) => {
                             state.sharpen(&mut board);
                             state.services = Some(feed::service_catalog(&answer.json));
@@ -742,6 +744,7 @@ fn edit_services(
     with(|app| {
         app.settings.edit_lines(id, edit);
         let walk_lead = app.settings.walk_lead();
+        let run = app.settings.run();
         app.save();
         if let Some(stop) = app.settings.stop(id)
             && let Some(state) = app.stops.get_mut(id)
@@ -751,7 +754,7 @@ fn edit_services(
                 .as_ref()
                 .zip(state.pull.succeeded_at)
                 .and_then(|(payload, fetched_at)| {
-                    data::board(stop, walk_lead, payload, fetched_at, Utc::now()).ok()
+                    data::board(stop, walk_lead, run, payload, fetched_at, Utc::now()).ok()
                 })
                 .map(|mut board| {
                     state.sharpen(&mut board);
@@ -977,6 +980,19 @@ fn listen() {
             {
                 let _ = control.focus();
             }
+            return;
+        }
+        if target.id() == "run-minutes" {
+            let Some(minutes) = walk_value(&value)
+                .filter(|minutes| *minutes <= ding_departures::config::MAX_RUN_MINUTES)
+            else {
+                return;
+            };
+            with(|app| {
+                app.settings.set_run(minutes);
+                app.save();
+                app.sync_boards();
+            });
             return;
         }
         if target.id() == "walk-lead" {
