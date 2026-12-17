@@ -129,6 +129,39 @@ impl Model {
     }
 }
 
+/// How a partial refresh tells the V2 controllers the old and new image.
+/// Waveshare's own drivers disagree, so the panel can be tested with each
+/// (`EPD_PARTIAL_MODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PartialMode {
+    /// The previous image as old data, 1 for white (Waveshare's C driver's
+    /// polarity): pixels turning white are driven too.
+    #[default]
+    Previous,
+    /// Old data all white, 1 for white: Waveshare's C driver exactly.
+    White,
+    /// Old data all `0xff`, new data 1 for black: Waveshare's Python driver.
+    Inverted,
+}
+
+impl PartialMode {
+    /// The name in `EPD_PARTIAL_MODE` and on the diagnostics page.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Previous => "previous",
+            Self::White => "white",
+            Self::Inverted => "inverted",
+        }
+    }
+
+    /// Parses [`Self::name`].
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Previous, Self::White, Self::Inverted]
+            .into_iter()
+            .find(|mode| mode.name() == name.trim())
+    }
+}
+
 /// A byte-aligned window of the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {

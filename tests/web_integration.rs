@@ -66,6 +66,7 @@ impl Server {
             .env("BOARD_DATASET", dataset)
             .env("WEB_LISTEN", "127.0.0.1:0")
             .env("EPD_STATUS", directory.join("status.json"))
+            .env("EPD_COMMAND", directory.join("command.json"))
             .env_remove("WEB_ALLOWED_HOSTS")
             .envs(environment.iter().copied())
             .stdout(Stdio::null());
@@ -466,6 +467,7 @@ fn diagnostics_buttons_leave_requests_for_the_panel() {
         "full_refreshes": 1, "partial_refreshes": 3, "unchanged": 0,
         "last_refresh_at": now, "last_refresh_ms": 1_600, "last_station": "Ulm Ehinger Tor",
         "last_error": null, "supports_partial": true, "last_busy_ms": 3,
+        "next_refresh_at": now + chrono::TimeDelta::seconds(40), "partial_mode": "previous",
         "events": [{"at": now, "kind": "partial", "ms": 1_600, "busy_ms": 3, "windows": 2,
             "pixels": 9_600, "manual": false, "station": "Ulm Ehinger Tor", "error": null}]
     });
@@ -483,11 +485,16 @@ fn diagnostics_buttons_leave_requests_for_the_panel() {
     assert!(!command.exists());
     // Plain HTTP on the LAN: no Sec-Fetch-Site, and `Origin: null` with
     // the site's referrer policy.
-    let answer = post("Origin: null\r\n", &form("partial-test"));
+    let answer = post(
+        "Origin: null\r\n",
+        &format!("{}&mode=white", form("partial-card")),
+    );
     assert!(answer.starts_with("HTTP/1.1 303"), "{answer}");
-    assert!(answer.contains("/debug?sent=partial-test"), "{answer}");
+    assert!(answer.contains("/debug?sent=partial-card"), "{answer}");
+    assert!(answer.contains("mode=white"), "{answer}");
     let request: serde_json::Value = serde_json::from_slice(&fs::read(&command).unwrap()).unwrap();
-    assert_eq!(request["action"], "partial-test");
+    assert_eq!(request["action"], "partial-card");
+    assert_eq!(request["mode"], "white");
     let origin = format!(
         "Origin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\n",
         server.port
@@ -504,6 +511,13 @@ fn diagnostics_buttons_leave_requests_for_the_panel() {
         "Recent panel activity",
         "probably had no effect",
         "Requested: fast full",
+        "value=\"partial-card\"",
+        "value=\"partial-replay\"",
+        "value=\"clear\"",
+        "name=\"mode\"",
+        "Planned refreshes",
+        "class=\"countdown\"",
+        "/debug.js",
     ] {
         assert!(page.contains(expected), "missing {expected:?}");
     }

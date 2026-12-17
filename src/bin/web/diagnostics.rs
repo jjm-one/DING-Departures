@@ -158,10 +158,13 @@ pub async fn command(
     if panel_status(&web).is_none() {
         return (StatusCode::CONFLICT, "The panel service is not running").into_response();
     }
-    let path = web.panel_status.with_file_name(health::PANEL_COMMAND);
+    let path = web.panel_command.clone();
     let command = health::PanelCommand {
         action,
         requested_at: Utc::now(),
+        mode: field("mode")
+            .and_then(ding_departures::panel::PartialMode::parse)
+            .map(|mode| mode.name().to_owned()),
     };
     if let Err(error) = ding_departures::storage::write_json(&path, &command) {
         eprintln!("Panel request {}: {error:#}", path.display());
@@ -172,9 +175,13 @@ pub async fn command(
             .into_response();
     }
     let location = format!(
-        "/debug?sent={}&at={}#panel",
+        "/debug?sent={}&at={}{}#panel",
         action.name(),
-        Utc::now().timestamp()
+        Utc::now().timestamp(),
+        command
+            .mode
+            .as_ref()
+            .map_or(String::new(), |mode| format!("&mode={mode}"))
     );
     (
         StatusCode::SEE_OTHER,
@@ -265,7 +272,10 @@ impl Words {
             "full" => t("voll", "full"),
             "fast" => t("schnell voll", "fast full"),
             "partial" => t("teilweise", "partial"),
-            "partial-test" => t("Test Teilaktualisierung", "partial refresh test"),
+            "partial-test" => t("Test: Feld umkehren", "test: invert a window"),
+            "partial-card" => t("Test: Testkarte", "test: test card"),
+            "partial-replay" => t("Test: letzte wiederholen", "test: repeat the last"),
+            "clear" => t("Anzeige geleert", "display cleared"),
             "next" => t("nächste Haltestelle", "next stop"),
             "full-requested" => t("volle angefordert", "full requested"),
             "fast-requested" => t("schnelle angefordert", "fast requested"),
@@ -484,58 +494,139 @@ fn text(key: &str, value: impl Into<String>) -> Row {
     Row::Text(key.into(), value.into())
 }
 
+/// A countdown to `at`: the page's script counts it down each second.
+fn countdown(words: &Words, at: Option<Time>) -> String {
+    let Some(at) = at else {
+        return "—".into();
+    };
+    let seconds = (at - words.now).num_seconds();
+    let text = if seconds <= 0 {
+        words.t("jetzt", "now").to_owned()
+    } else {
+        format!(
+            "{} {}:{:02}",
+            words.t("in", "in"),
+            seconds / 60,
+            seconds % 60
+        )
+    };
+    format!(
+        "<time class=\"countdown\" datetime=\"{}\" data-now=\"{}\">{}</time> <span class=\"status-detail\">{}</span>",
+        at.to_rfc3339(),
+        escape(words.t("jetzt", "now")),
+        escape(&text),
+        escape(&words.when(Some(at)))
+    )
+}
+
+/// When the panel refreshes next, by kind, counting down.
+fn panel_timers(html: &mut String, words: &Words, status: &PanelStatus) {
+    let t = |de, en| words.t(de, en);
+    let none = |label: &str| -> String {
+        match status.planned_until {
+            Some(_) => escape(t(
+                "nicht in der nächsten Stunde (ohne neue Daten)",
+                "not within the next hour (without new data)",
+            )),
+            None => escape(label),
+        }
+    };
+    let row = |key: &str, value: String| {
+        format!(
+            "<tr><th scope=\"row\">{}</th><td>{value}</td></tr>",
+            escape(key)
+        )
+    };
+    let planned = |at: Option<Time>| {
+        if at.is_some() {
+            countdown(words, at)
+        } else {
+            none(t("wird berechnet", "being worked out"))
+        }
+    };
+    let mut rows = vec![
+        row(
+            t("Nächste Prüfung", "Next check"),
+            countdown(words, status.next_refresh_at),
+        ),
+        row(
+            t("Nächste Teilaktualisierung", "Next partial refresh"),
+            if status.supports_partial && status.mode == "partial" {
+                planned(status.next_partial_at)
+            } else {
+                escape(t("aus", "off"))
+            },
+        ),
+        row(
+            t(
+                "Nächste schnelle volle Aktualisierung",
+                "Next fast full refresh",
+            ),
+            planned(status.next_fast_at),
+        ),
+        row(
+            t(
+                "Nächste gründliche volle Aktualisierung",
+                "Next thorough full refresh",
+            ),
+            planned(status.next_full_at),
+        ),
+        row(
+            t(
+                "Volle Aktualisierung frühestens (Ruhezeit)",
+                "Full refresh not before (rest)",
+            ),
+            countdown(words, status.full_allowed_at),
+        ),
+        row(
+            t(
+                "Gründliche fällig ab (stündlich)",
+                "Thorough due from (hourly)",
+            ),
+            countdown(words, status.clean_due_at),
+        ),
+    ];
+    rows.push(row(
+        t(
+            "Teilaktualisierungen bis zum Aufräumen",
+            "Partial refreshes until cleanup",
+        ),
+        format!(
+            "{} / {}",
+            status.partials_since_full,
+            ding_departures::refresh::MAX_PARTIALS
+        ),
+    ));
+    html.push_str(&format!(
+        "<section class=\"diagnostic-card\"><h2>{}</h2><table><tbody>{}</tbody></table><p class=\"panel-hint\">{}</p></section>",
+        escape(t("Geplante Aktualisierungen", "Planned refreshes")),
+        rows.concat(),
+        escape(t(
+            "Vorausberechnet mit den aktuellen Daten; neue Daten können den Plan ändern.",
+            "Worked out ahead with the current data; new data can change the plan.",
+        ))
+    ));
+}
+
 /// Buttons that ask the panel service for a refresh, with what each does
-/// and whether one waits. Full refreshes wait for the panel's rest between
-/// them; the partial test inverts a window and restores it. `sent`: the
-/// action just requested, confirmed above the buttons.
+/// and whether one waits. `sent`: the action just requested, confirmed
+/// above the buttons; `mode`: the partial mode chosen last.
 fn panel_controls(
     html: &mut String,
     words: &Words,
     status: &PanelStatus,
     token: &str,
     sent: Option<&str>,
+    mode: Option<&str>,
 ) {
     let t = |de, en| words.t(de, en);
-    let rest = status
-        .last_full_at
-        .map(|at| at + TimeDelta::seconds(178))
-        .filter(|at| *at > words.now);
-    let rest_note =
-        rest.map(|at| format!("{} {}", t("frühestens", "not before"), words.when(Some(at))));
-    let mut buttons: Vec<(&str, &str, String)> = vec![
-        (
-            "full",
-            t("Volle Aktualisierung", "Full refresh"),
-            rest_note.clone().unwrap_or_else(|| {
-                t(
-                    "Gründlich, entfernt Geisterbilder",
-                    "Thorough, clears ghosting",
-                )
-                .into()
-            }),
-        ),
-        (
-            "fast",
-            t("Schnelle volle Aktualisierung", "Fast full refresh"),
-            rest_note.unwrap_or_else(|| t("Schneller, mit Rot", "Quicker, with red").into()),
-        ),
-    ];
-    if status.supports_partial {
-        buttons.push((
-            "partial-test",
-            t("Teilaktualisierung testen", "Test partial refresh"),
-            t(
-                "Feld 3 s umkehren und wiederherstellen",
-                "Invert a window for 3 s, then restore it",
-            )
-            .into(),
-        ));
-    }
-    buttons.push((
-        "next",
-        t("Nächste Haltestelle", "Next stop"),
-        t("Wie der Knopf am Gerät", "Like the button on the device").into(),
-    ));
+    let rest = status.full_allowed_at.filter(|at| *at > words.now);
+    let rest_note = |text: &str| {
+        rest.map_or_else(
+            || text.to_owned(),
+            |at| format!("{} {}", t("frühestens", "not before"), words.when(Some(at))),
+        )
+    };
     html.push_str(&format!(
         "<section class=\"diagnostic-card\" id=\"panel\"><h2>{}</h2>",
         escape(t("E-Paper steuern", "Control the e-paper"))
@@ -547,7 +638,7 @@ fn panel_controls(
             escape(&words.refresh_kind(action))
         ));
     }
-    if let Some(command) = status.pending {
+    if let Some(command) = &status.pending {
         html.push_str(&format!(
             "<p class=\"panel-sent\">{} {} · {}</p>",
             escape(t("Wartet:", "Waiting:")),
@@ -558,23 +649,143 @@ fn panel_controls(
             ))
         ));
     }
-    html.push_str("<form class=\"panel-controls\" method=\"post\" action=\"/panel/command\">");
     html.push_str(&format!(
-        "<input type=\"hidden\" name=\"token\" value=\"{}\">",
+        "<form method=\"post\" action=\"/panel/command\"><input type=\"hidden\" name=\"token\" value=\"{}\">",
         escape(token)
     ));
-    for (action, label, hint) in buttons {
+    let group = |html: &mut String, title: &str, buttons: &[(&str, &str, String)], extra: &str| {
         html.push_str(&format!(
-            "<button type=\"submit\" name=\"action\" value=\"{action}\"><span>{}</span><small>{}</small></button>",
-            escape(label),
-            escape(&hint)
+            "<fieldset class=\"panel-group\"><legend>{}</legend>{extra}<div class=\"panel-controls\">",
+            escape(title)
         ));
+        for (action, label, hint) in buttons {
+            html.push_str(&format!(
+                "<button type=\"submit\" name=\"action\" value=\"{action}\"><span>{}</span><small>{}</small></button>",
+                escape(label),
+                escape(hint)
+            ));
+        }
+        html.push_str("</div></fieldset>");
+    };
+    group(
+        html,
+        t("Ganze Anzeige", "Whole display"),
+        &[
+            (
+                "full",
+                t("Volle Aktualisierung", "Full refresh"),
+                rest_note(t(
+                    "Gründlich, entfernt Geisterbilder",
+                    "Thorough, clears ghosting",
+                )),
+            ),
+            (
+                "fast",
+                t("Schnelle volle Aktualisierung", "Fast full refresh"),
+                rest_note(t("Schneller, mit Rot", "Quicker, with red")),
+            ),
+            (
+                "clear",
+                t("Anzeige leeren", "Clear the display"),
+                t(
+                    "Ganz weiß; die Tafel kommt nach der Ruhezeit zurück",
+                    "All white; the board returns after the rest",
+                )
+                .into(),
+            ),
+        ],
+        "",
+    );
+    if status.supports_partial {
+        let current = mode
+            .or(status.partial_mode.as_deref())
+            .unwrap_or("previous");
+        let options = [
+            (
+                "previous",
+                t(
+                    "vorheriges Bild als alt (Standard)",
+                    "previous image as old (default)",
+                ),
+            ),
+            (
+                "white",
+                t("alt = weiß (Waveshare C)", "old = white (Waveshare C)"),
+            ),
+            (
+                "inverted",
+                t(
+                    "alt = 0xFF, neu invertiert (Waveshare Python)",
+                    "old = 0xFF, new inverted (Waveshare Python)",
+                ),
+            ),
+        ]
+        .iter()
+        .map(|(value, label)| {
+            format!(
+                "<option value=\"{value}\"{}>{}</option>",
+                if *value == current { " selected" } else { "" },
+                escape(label)
+            )
+        })
+        .collect::<String>();
+        let select = format!(
+            "<label class=\"panel-mode\">{} <select name=\"mode\">{options}</select></label>",
+            escape(t("Datenvariante", "Data variant"))
+        );
+        group(
+            html,
+            t("Teilaktualisierung testen", "Test partial refresh"),
+            &[
+                (
+                    "partial-card",
+                    t("Testkarte ein- und ausblenden", "Show and hide a test card"),
+                    t(
+                        "Neuer Text mit Uhrzeit für 5 s, dann weg",
+                        "New text with the time for 5 s, then gone",
+                    )
+                    .into(),
+                ),
+                (
+                    "partial-test",
+                    t("Feld umkehren", "Invert a window"),
+                    t(
+                        "3 s schwarz/weiß vertauscht",
+                        "Black and white swapped for 3 s",
+                    )
+                    .into(),
+                ),
+                (
+                    "partial-replay",
+                    t(
+                        "Letzte Teilaktualisierung wiederholen",
+                        "Repeat the last partial refresh",
+                    ),
+                    t(
+                        "Rückgängig, 3 s, dann wieder wie geplant",
+                        "Undone, 3 s, then as planned again",
+                    )
+                    .into(),
+                ),
+            ],
+            &select,
+        );
     }
+    group(
+        html,
+        t("Haltestelle", "Stop"),
+        &[(
+            "next",
+            t("Nächste Haltestelle", "Next stop"),
+            t("Wie der Knopf am Gerät", "Like the button on the device").into(),
+        )],
+        "",
+    );
     html.push_str(&format!(
         "</form><p class=\"panel-hint\">{}</p></section>",
         escape(t(
-            "Die Anzeige übernimmt Anfragen innerhalb einer Sekunde; das Ergebnis steht unter „Letzte Vorgänge“. Zwischen vollen Aktualisierungen braucht das Panel 3 Minuten Ruhe.",
-            "The panel picks requests up within a second; the result appears under “Recent panel activity”. The panel needs 3 minutes of rest between full refreshes.",
+            "Die Anzeige übernimmt Anfragen innerhalb einer Sekunde; das Ergebnis steht unter „Letzte Vorgänge“. Zwischen vollen Aktualisierungen braucht das Panel 3 Minuten Ruhe, zwischen zwei Tests 20 Sekunden. Zeigt eine Testvariante sichtbar Wirkung, die Standardvariante aber nicht, EPD_PARTIAL_MODE auf diese Variante setzen.",
+            "The panel picks requests up within a second; the result appears under “Recent panel activity”. The panel needs 3 minutes of rest between full refreshes and 20 seconds between tests. If a test variant visibly works and the default does not, set EPD_PARTIAL_MODE to that variant.",
         ))
     ));
 }
@@ -596,6 +807,9 @@ fn panel_events(html: &mut String, words: &Words, status: &PanelStatus) {
     ));
     for event in &status.events {
         let mut kind = words.refresh_kind(&event.kind);
+        if let Some(mode) = event.mode.as_deref().filter(|mode| *mode != "previous") {
+            kind.push_str(&format!(" · {mode}"));
+        }
         if event.manual {
             kind.push_str(t(" (manuell)", " (manual)"));
         }
@@ -679,6 +893,7 @@ fn counts(words: &Words, counts: Counts) -> String {
 pub struct Sent {
     sent: Option<String>,
     at: Option<i64>,
+    mode: Option<String>,
 }
 
 pub async fn page(
@@ -697,7 +912,7 @@ pub async fn page(
     let t = |de, en| words.t(de, en);
     let title = t("Diagnose", "Diagnostics");
     let mut html = format!(
-        "<!doctype html><html lang=\"{}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta http-equiv=\"refresh\" content=\"10\"><title>{title} · DING Departures</title><link rel=\"icon\" href=\"/icons/icon.svg\" type=\"image/svg+xml\"><link rel=\"stylesheet\" href=\"/preview.css\"><main><nav aria-label=\"Navigation\"><a href=\"/\">{}</a><a href=\"/panel\">{}</a><a href=\"/debug\" aria-current=\"page\">{title}</a></nav><h1>{title}</h1>",
+        "<!doctype html><html lang=\"{}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta http-equiv=\"refresh\" content=\"20\"><title>{title} · DING Departures</title><link rel=\"icon\" href=\"/icons/icon.svg\" type=\"image/svg+xml\"><link rel=\"stylesheet\" href=\"/preview.css\"><script src=\"/debug.js\" defer></script><main><nav aria-label=\"Navigation\"><a href=\"/\">{}</a><a href=\"/panel\">{}</a><a href=\"/debug\" aria-current=\"page\">{title}</a></nav><h1>{title}</h1>",
         t("de", "en"),
         t("Abfahrtstafel", "Departure board"),
         t("E-Paper-Simulation", "E-paper simulation"),
@@ -943,7 +1158,7 @@ pub async fn page(
                 ),
                 text(
                     t("Wartende Anfrage", "Waiting request"),
-                    status.pending.map_or("—".into(), |command| {
+                    status.pending.as_ref().map_or("—".into(), |command| {
                         format!(
                             "{} · {}",
                             words.refresh_kind(command.action.name()),
@@ -959,7 +1174,20 @@ pub async fn page(
             .and_then(health::PanelAction::parse)
             .filter(|_| sent.at.is_some_and(|at| (now.timestamp() - at).abs() < 60))
             .map(health::PanelAction::name);
-        panel_controls(&mut html, &words, status, &web.command_token, confirmed);
+        let mode = sent
+            .mode
+            .as_deref()
+            .and_then(ding_departures::panel::PartialMode::parse)
+            .map(|mode| mode.name());
+        panel_timers(&mut html, &words, status);
+        panel_controls(
+            &mut html,
+            &words,
+            status,
+            &web.command_token,
+            confirmed,
+            mode,
+        );
         panel_events(&mut html, &words, status);
     }
 

@@ -11,9 +11,9 @@ COPY assets/ assets/
 COPY scripts/collect-licenses.sh scripts/collect-licenses.sh
 ARG SERVICE
 RUN cargo build --locked --release --no-default-features --features "${SERVICE}" --bin "${SERVICE}" \
-    && mkdir -p /out /data/board /data/public /panel \
-    && touch /data/board/.volume /data/public/.volume \
-    && chown -R 65532:65532 /data \
+    && mkdir -p /out /data/board /data/public /panel /requests \
+    && touch /data/board/.volume /data/public/.volume /requests/.volume \
+    && chown -R 65532:65532 /data /requests \
     && cp "target/release/${SERVICE}" /out/service \
     && sh scripts/collect-licenses.sh "${SERVICE}" /out/rust-dependencies.txt
 
@@ -50,6 +50,8 @@ ENTRYPOINT ["/service"]
 
 FROM runtime AS web
 COPY --from=build /out/service /service
+# Requests for the panel service; a named volume takes this owner.
+COPY --from=build --chown=65532:65532 /requests/ /requests/
 COPY assets/fonts/OFL.txt /licenses/Inter-OFL.txt
 COPY licenses/Material-Symbols-LICENSE.txt /licenses/
 ENV WEB_LISTEN=0.0.0.0:8080
@@ -63,6 +65,7 @@ FROM runtime AS spi
 COPY --from=build /out/service /service
 COPY assets/fonts/OFL.txt licenses/Waveshare-EPD.txt licenses/Material-Symbols-LICENSE.txt /licenses/
 COPY --from=build /panel/ /panel/
+COPY --from=build --chown=65532:65532 /requests/ /requests/
 # Healthy while the panel service's heartbeat in /panel/status.json is fresh.
 HEALTHCHECK --interval=60s --timeout=10s --start-period=5m --retries=3 CMD ["/service", "--health"]
 ENTRYPOINT ["/service"]

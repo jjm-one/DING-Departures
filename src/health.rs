@@ -25,8 +25,8 @@ pub const PANEL_VERSION: u32 = 1;
 /// Default location of the panel service's status file.
 pub const PANEL_STATUS: &str = "/panel/status.json";
 /// Where the local board leaves a manual refresh request for the panel
-/// service, next to its status file.
-pub const PANEL_COMMAND: &str = "command.json";
+/// service: a volume of its own that the board (not root) can write to.
+pub const PANEL_COMMAND: &str = "/requests/command.json";
 /// Panel events kept in the status file.
 pub const PANEL_EVENTS: usize = 20;
 
@@ -40,6 +40,12 @@ pub enum PanelAction {
     Fast,
     /// A partial refresh test: a window inverted and restored.
     PartialTest,
+    /// A partial refresh test: a card with new text drawn and removed.
+    PartialCard,
+    /// The last planned partial refresh undone and made again.
+    PartialReplay,
+    /// The panel wiped white; the board returns after the panel's rest.
+    Clear,
     /// The next stop, like the button.
     Next,
 }
@@ -51,25 +57,40 @@ impl PanelAction {
             Self::Full => "full",
             Self::Fast => "fast",
             Self::PartialTest => "partial-test",
+            Self::PartialCard => "partial-card",
+            Self::PartialReplay => "partial-replay",
+            Self::Clear => "clear",
             Self::Next => "next",
         }
     }
 
     /// Parses [`Self::name`].
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::Full, Self::Fast, Self::PartialTest, Self::Next]
-            .into_iter()
-            .find(|action| action.name() == name)
+        [
+            Self::Full,
+            Self::Fast,
+            Self::PartialTest,
+            Self::PartialCard,
+            Self::PartialReplay,
+            Self::Clear,
+            Self::Next,
+        ]
+        .into_iter()
+        .find(|action| action.name() == name)
     }
 }
 
 /// A manual refresh request (`/panel/command.json`).
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PanelCommand {
     /// What to do.
     pub action: PanelAction,
     /// When it was asked for; old requests are ignored.
     pub requested_at: Time,
+    /// For partial tests: how the data is sent (`previous`, `white` or
+    /// `inverted`); the service's setting when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// One refresh or request of the panel service, for the diagnostics.
@@ -86,6 +107,9 @@ pub struct PanelEvent {
     pub busy_ms: Option<u64>,
     /// Partial windows.
     pub windows: Option<usize>,
+    /// How a partial refresh sent its data.
+    #[serde(default)]
+    pub mode: Option<String>,
     /// Pixels in those windows.
     pub pixels: Option<usize>,
     /// Asked for on the diagnostics page.
@@ -167,6 +191,28 @@ pub struct PanelStatus {
     /// The last refreshes and requests, newest first.
     #[serde(default)]
     pub events: VecDeque<PanelEvent>,
+    /// How partial refreshes send their data (`EPD_PARTIAL_MODE`).
+    #[serde(default)]
+    pub partial_mode: Option<String>,
+    /// When the panel may make its next full refresh, after its rest.
+    #[serde(default)]
+    pub full_allowed_at: Option<Time>,
+    /// From when the hourly thorough full refresh is due.
+    #[serde(default)]
+    pub clean_due_at: Option<Time>,
+    /// The next planned partial, fast full and thorough full refresh with
+    /// the current data, as far as the service looked ahead.
+    #[serde(default)]
+    pub next_partial_at: Option<Time>,
+    /// See `next_partial_at`.
+    #[serde(default)]
+    pub next_fast_at: Option<Time>,
+    /// See `next_partial_at`.
+    #[serde(default)]
+    pub next_full_at: Option<Time>,
+    /// How far ahead the service looked, and when.
+    #[serde(default)]
+    pub planned_until: Option<Time>,
 }
 
 impl PanelStatus {

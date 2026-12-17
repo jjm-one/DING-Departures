@@ -3,7 +3,7 @@
 
 //! The panel driver over Linux SPI and GPIO.
 
-use super::{LARGE, Model, Region};
+use super::{LARGE, Model, PartialMode, Region};
 use crate::render::{ACCENT, BLACK, Resolution, WHITE};
 use anyhow::{Context, Result, bail, ensure};
 use gpiocdev::{Request, line::Value};
@@ -228,6 +228,8 @@ pub struct Partial<'a> {
 pub struct Driver<I> {
     io: I,
     model: Model,
+    /// How partial refreshes send their data.
+    pub partial_mode: PartialMode,
     /// Time the controller reported BUSY after refresh commands in the
     /// last [`Driver::draw`].
     busy: Duration,
@@ -238,6 +240,7 @@ impl<I: Interface> Driver<I> {
         Self {
             io,
             model,
+            partial_mode: PartialMode::default(),
             busy: Duration::ZERO,
         }
     }
@@ -481,16 +484,33 @@ impl<I: Interface> Driver<I> {
         let black = |p| p == BLACK;
         for &region in partial.regions {
             self.window(region)?;
-            self.command(
-                0x10,
-                &plane(partial.before, LARGE.width, region, black, true),
-            )?;
-            self.command(0x13, &plane(pixels, LARGE.width, region, black, true))?;
+            let (old, new) = match self.partial_mode {
+                PartialMode::Previous => (
+                    plane(partial.before, LARGE.width, region, black, true),
+                    plane(pixels, LARGE.width, region, black, true),
+                ),
+                PartialMode::White => (
+                    vec![0xff; region.len()],
+                    plane(pixels, LARGE.width, region, black, true),
+                ),
+                PartialMode::Inverted => (
+                    vec![0xff; region.len()],
+                    plane(pixels, LARGE.width, region, black, false),
+                ),
+            };
+            self.command(0x10, &old)?;
+            self.command(0x13, &new)?;
             self.update()?;
             // Partial mode off, as Waveshare's (B) V2 driver ends a window.
             self.command(0x92, &[])?;
         }
         Ok(())
+    }
+
+    /// Wipes the panel white with a thorough full refresh.
+    pub fn clear(&mut self) -> Result<()> {
+        let white = vec![WHITE; self.model.resolution().pixels()];
+        self.draw(&white, Refresh::Full)
     }
 
     /// Shows `pixels` (white, black and accent inks at the model's
@@ -768,6 +788,44 @@ mod tests {
         driver.draw(&new, Refresh::Partial(partial)).unwrap();
         new[800 * 3 + 10] = ACCENT;
         assert!(driver.draw(&new, Refresh::Partial(partial)).is_err());
+    }
+
+    #[test]
+    fn partial_modes_follow_waveshares_drivers() {
+        let resolution = Model::ColorV2.resolution();
+        let old = vec![WHITE; resolution.pixels()];
+        let mut new = old.clone();
+        new[9] = BLACK;
+        let regions = [Region {
+            left: 8,
+            right: 16,
+            top: 0,
+            bottom: 1,
+        }];
+        let partial = Partial {
+            regions: &regions,
+            before: &new,
+        };
+        let sent = |mode: PartialMode| {
+            let mut driver = Driver::new(Recording::default(), Model::ColorV2);
+            driver.partial_mode = mode;
+            // Back from black to white at x = 9.
+            driver.draw(&old, Refresh::Partial(partial)).unwrap();
+            (
+                driver.io.after(0x10).to_vec(),
+                driver.io.after(0x13).to_vec(),
+            )
+        };
+        assert_eq!(sent(PartialMode::Previous), (vec![0b1011_1111], vec![0xff]));
+        assert_eq!(sent(PartialMode::White), (vec![0xff], vec![0xff]));
+        assert_eq!(sent(PartialMode::Inverted), (vec![0xff], vec![0x00]));
+        assert_eq!(PartialMode::parse(" white "), Some(PartialMode::White));
+        assert!(PartialMode::parse("other").is_none());
+        // Clearing is a thorough full refresh of white.
+        let mut driver = Driver::new(Recording::default(), Model::ColorV2);
+        driver.clear().unwrap();
+        assert!(driver.io.after(0x10).iter().all(|byte| *byte == 0xff));
+        assert!(driver.io.after(0x13).iter().all(|byte| *byte == 0));
     }
 
     #[test]

@@ -100,6 +100,9 @@ struct Web {
     /// Secret of this run in the diagnostics page's panel form: only that
     /// page can ask the panel for refreshes.
     command_token: String,
+    /// Where requests for the panel go (`EPD_COMMAND`), in a volume this
+    /// service can write.
+    panel_command: PathBuf,
     started_at: DateTime<Utc>,
     started: Instant,
     last_denial: AtomicU64,
@@ -533,6 +536,9 @@ async fn main() -> Result<()> {
         cache: Mutex::default(),
         traffic: Mutex::default(),
         command_token: random_token()?,
+        panel_command: env::var_os("EPD_COMMAND")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| health::PANEL_COMMAND.into()),
         panel_status: env::var_os("EPD_STATUS")
             .map(PathBuf::from)
             .unwrap_or_else(|| health::PANEL_STATUS.into()),
@@ -611,6 +617,15 @@ async fn main() -> Result<()> {
                 media(
                     "text/css; charset=utf-8",
                     include_str!("../../../assets/preview.css"),
+                )
+            }),
+        )
+        .route(
+            "/debug.js",
+            get(|| async {
+                media(
+                    "text/javascript; charset=utf-8",
+                    include_str!("../../../assets/debug.js"),
                 )
             }),
         )

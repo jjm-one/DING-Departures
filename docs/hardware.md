@@ -55,9 +55,21 @@ Partial refresh changes black and white pixels in small windows clear of red. Re
 
 ### Check and trigger refreshes
 
-The local diagnostics page (`/debug`) shows the panel's refresh counts, the last full and partial refresh, the wiring, and its last 20 refreshes with their duration and the time the controller reported BUSY. A refresh with almost no BUSY time did not change the panel; the page flags it.
+The local diagnostics page (`/debug`) shows the panel's refresh counts, the last full and partial refresh, the wiring, and its last 20 refreshes with their duration and the time the controller reported BUSY. A refresh with almost no BUSY time did not change the panel; the page flags it. **Planned refreshes** counts down to the next check and to the next partial, fast full and thorough full refresh, worked out ahead with the current data.
 
-The buttons under **Control the e-paper** ask the panel service for a thorough or fast full refresh, a partial refresh test, or the next stop. Full refreshes wait for the panel's rest of 180 seconds. The partial test inverts a black-and-white window for three seconds and restores it, so both directions of partial refresh show. Only forms of the page itself may send requests; the local board needs write access to the `panel-state` volume for them.
+The buttons under **Control the e-paper** ask the panel service for:
+
+- a thorough or fast full refresh, or a white panel; all wait for the panel's rest of 180 seconds, and the board returns after a clear with the next full refresh;
+- partial refresh tests: a card with new text and the time shown for five seconds and removed, a window inverted for three seconds, or the last planned partial refresh undone and made again; tests are 20 seconds apart;
+- the next stop.
+
+The board writes requests to the `panel-requests` volume; the panel service only reads it. Only the page's own form, with its per-start token, may send them.
+
+### Partial refresh variants
+
+Waveshare's C and Python drivers send partial data differently. `EPD_PARTIAL_MODE` chooses how: `previous` (default) sends the previous image as old data, 1 for white; `white` sends all-white old data like the C driver; `inverted` sends all-`0xFF` old data and 1 for black like the Python driver. The partial tests take a variant from the page, so each can be tried before changing the setting.
+
+If no variant changes the panel, use `EPD_REFRESH=full`: the panel then refreshes fully, at most every three minutes.
 
 ## Synchronize the clock
 

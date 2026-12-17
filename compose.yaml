@@ -42,9 +42,10 @@ services:
       WEB_PREVIEW: ${WEB_PREVIEW:-panel}
     volumes:
       - board-data:/data:ro
-      # The diagnostics show the panel service's status file and leave
-      # manual refresh requests next to it.
-      - panel-state:/panel
+      # Read-only: the diagnostics show the panel service's status file.
+      - panel-state:/panel:ro
+      # The diagnostics page's requests for the panel (buttons).
+      - panel-requests:/requests
 
   public-web:
     <<: *hardening
@@ -78,6 +79,7 @@ services:
     environment:
       EPD_PANEL: ${EPD_PANEL:-waveshare-7.5-b-v2}
       EPD_REFRESH: ${EPD_REFRESH:-auto}
+      EPD_PARTIAL_MODE: ${EPD_PARTIAL_MODE:-previous}
       EPD_INTERVAL_SECONDS: ${EPD_INTERVAL_SECONDS:-}
       EPD_RESET_GPIO: ${EPD_RESET_GPIO:-17}
       EPD_DC_GPIO: ${EPD_DC_GPIO:-25}
@@ -92,8 +94,10 @@ services:
     volumes:
       - board-data:/data:ro
       - panel-state:/panel
+      - panel-requests:/requests:ro
 
 volumes:
   board-data:
   panel-state:
+  panel-requests:
   public-data:

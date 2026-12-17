@@ -53,16 +53,68 @@ pub fn simulate(
     from: Time,
     until: Time,
 ) -> Vec<Event> {
+    run(
+        Planner::default(),
+        snapshot,
+        setup,
+        palette,
+        from,
+        until,
+        |_| false,
+    )
+}
+
+/// When the panel service, in the state of `planner`, would next make each
+/// kind of refresh within `until`, for `snapshot` without new data: the
+/// countdowns on the diagnostics page. Stops once every kind is known.
+pub fn upcoming(
+    planner: &Planner,
+    snapshot: &Snapshot,
+    setup: Setup,
+    palette: Palette,
+    from: Time,
+    until: Time,
+) -> [Option<Time>; 3] {
+    let kinds = [Kind::Partial, Kind::Fast, Kind::Full];
+    let events = run(
+        planner.clone(),
+        snapshot,
+        setup,
+        palette,
+        from,
+        until,
+        |events| {
+            kinds
+                .iter()
+                .all(|kind| events.iter().any(|event: &Event| event.kind == *kind))
+        },
+    );
+    kinds.map(|kind| {
+        events
+            .iter()
+            .find(|event| event.kind == kind)
+            .map(|event| event.at)
+    })
+}
+
+fn run(
+    mut planner: Planner,
+    snapshot: &Snapshot,
+    setup: Setup,
+    palette: Palette,
+    from: Time,
+    until: Time,
+    done: impl Fn(&[Event]) -> bool,
+) -> Vec<Event> {
     let mut snapshot = snapshot.clone();
     for board in &mut snapshot.boards {
         board.stale_at = board.stale_at.max(until + TimeDelta::hours(1));
     }
     let (full, partial) = setup.model.refresh_seconds();
     let fast = setup.model.fast_seconds().unwrap_or(full);
-    let mut planner = Planner::default();
     let mut events = Vec::new();
     let mut now = from;
-    while now < until && !snapshot.boards.is_empty() {
+    while now < until && !snapshot.boards.is_empty() && !done(&events) {
         let decision = planner.decide(&snapshot, now, palette, setup);
         let (kind, seconds, regions, frame) = match &decision.step {
             Step::Wait => {
@@ -103,6 +155,29 @@ pub fn simulate(
 mod tests {
     use super::*;
     use crate::{panel::Model, refresh::sample};
+
+    #[test]
+    fn the_next_refresh_of_each_kind_is_known_ahead() {
+        let now: Time = "2026-12-12T14:00:01Z".parse().unwrap();
+        let snapshot = sample(now, &[9, 14, 35]);
+        let setup = Setup::new(Model::ColorV2);
+        let mut planner = Planner::default();
+        let first = planner.decide(&snapshot, now, Palette::Tricolor, setup);
+        planner.record(first, now, true);
+        let [partial, fast, full] = upcoming(
+            &planner,
+            &snapshot,
+            setup,
+            Palette::Tricolor,
+            now + TimeDelta::minutes(1),
+            now + TimeDelta::hours(1),
+        );
+        // The next minute changes in black only; the red needs a fast full
+        // refresh after the rest; the thorough one comes after an hour.
+        assert_eq!(partial, Some(now + TimeDelta::minutes(1)));
+        assert!(fast.is_some_and(|at| at >= now + TimeDelta::minutes(3)));
+        assert!(full.is_none_or(|at| at >= now + TimeDelta::minutes(59)));
+    }
 
     #[test]
     fn the_simulation_follows_the_planner() {

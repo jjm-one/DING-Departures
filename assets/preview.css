@@ -404,11 +404,42 @@ td {
 }
 
 /* Diagnostics: buttons for the e-paper and its recent activity. */
+.panel-group {
+  margin: 0 16px 12px;
+  padding: 0;
+  border: 0;
+}
+.panel-group legend {
+  padding: 0 0 6px;
+  color: var(--quiet);
+  font-size: 0.8125rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.panel-mode {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 0.875rem;
+}
+.panel-mode select {
+  min-height: 36px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--paper);
+  font: inherit;
+}
 .panel-controls {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 10px;
-  padding: 4px 16px 0;
+}
+.countdown {
+  font-variant-numeric: tabular-nums;
 }
 .panel-controls button {
   display: flex;

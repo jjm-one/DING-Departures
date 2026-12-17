@@ -612,6 +612,42 @@ pub fn render(
     render_with(data, now, pinned, fallback, Options::default())
 }
 
+/// A black-and-white test card of `width` × `height` panel pixels (layout
+/// pixels at scale 1): a frame, stripes and `lines` of text, for checking
+/// that partial refreshes draw and remove new content.
+pub fn test_card(width: usize, height: usize, lines: &[&str]) -> Vec<u8> {
+    let (w, h) = (width as f32, height as f32);
+    let mut frame = Frame::sized(Palette::Monochrome, 1.0, w, h);
+    for (x, y, rw, rh) in [
+        (0.0, 0.0, w, 4.0),
+        (0.0, h - 4.0, w, 4.0),
+        (0.0, 0.0, 4.0, h),
+        (w - 4.0, 0.0, 4.0, h),
+    ] {
+        frame.rect(x, y, rw, rh, BLACK);
+    }
+    // Stripes along the left edge, every other one black.
+    let mut y = 12.0;
+    while y + 8.0 < h - 8.0 {
+        frame.rect(12.0, y, 32.0, 8.0, BLACK);
+        y += 16.0;
+    }
+    let step = (h - 16.0) / lines.len().max(1) as f32;
+    for (index, line) in lines.iter().enumerate() {
+        frame.text(
+            line,
+            60.0,
+            8.0 + step * (index as f32 + 0.5),
+            Text {
+                width: w - 72.0,
+                min_size: SMALL,
+                ..bold(LABEL)
+            },
+        );
+    }
+    frame.pixels
+}
+
 /// Renders the board with explicit options. Layout and the black/white/red
 /// palette never depend on the options; only pixel density and output size do.
 pub fn render_with(
@@ -1432,6 +1468,17 @@ mod tests {
             requests: Default::default(),
             sources: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_test_card_is_black_and_white_with_its_text() {
+        let card = test_card(400, 96, &["Test 14:55:00"]);
+        assert_eq!(card.len(), 400 * 96);
+        assert!(card.iter().all(|pixel| *pixel == BLACK || *pixel == WHITE));
+        // Frame, stripes and text all ink the card.
+        assert_eq!(card[0], BLACK);
+        let inked = card.iter().filter(|pixel| **pixel == BLACK).count();
+        assert!(inked > 2_000 && inked < 400 * 96 / 2, "{inked}");
     }
 
     #[test]

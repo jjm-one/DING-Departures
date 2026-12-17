@@ -11,12 +11,13 @@
 use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use ding_departures::{
+    config::Palette,
     config::clock_ready,
     health::{self, PanelAction, PanelCommand, PanelEvent, PanelStatus},
     model::{Snapshot, Time},
-    panel::{Driver, LinuxIo, Model, Partial, Pins, Refresh},
+    panel::{Driver, LinuxIo, Model, Partial, PartialMode, Pins, Refresh, Region},
     refresh::{
-        MAX_WINDOWS, Planner, Setup, Step, content,
+        CLEAN_INTERVAL, MAX_WINDOWS, Planner, Setup, Step, content, simulate,
         timing::{FULL_MINIMUM, PARTIAL_MINIMUM, pace, poll_seconds},
         windows,
     },
@@ -28,7 +29,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -55,6 +56,8 @@ struct Config {
     data: PathBuf,
     state: PathBuf,
     status: PathBuf,
+    /// How partial refreshes send their data (`EPD_PARTIAL_MODE`).
+    partial_mode: PartialMode,
 }
 
 impl Config {
@@ -73,12 +76,18 @@ impl Config {
             data: PathBuf::from(value("BOARD_DATASET", storage::DATASET)),
             state: PathBuf::from(value("EPD_STATE", "/panel/last-refresh.json")),
             status: PathBuf::from(value("EPD_STATUS", health::PANEL_STATUS)),
+            partial_mode: {
+                let mode = value("EPD_PARTIAL_MODE", "previous");
+                PartialMode::parse(&mode).with_context(|| {
+                    format!("EPD_PARTIAL_MODE must be previous, white or inverted, not {mode:?}")
+                })?
+            },
         })
     }
 
-    /// Where the diagnostics page leaves requests: next to the status file.
+    /// Where the diagnostics page leaves requests.
     fn command(&self) -> PathBuf {
-        self.status.with_file_name(health::PANEL_COMMAND)
+        PathBuf::from(value("EPD_COMMAND", health::PANEL_COMMAND))
     }
 
     /// Passes hardware-independent refresh settings to the planner.
@@ -171,9 +180,16 @@ fn main() -> Result<()> {
     let mut display = config.open()?;
     listen_for_button()?;
     let command_path = config.command();
-    // Requests from before this start are not for this run.
-    let _ = fs::remove_file(&command_path);
+    // Requests from before this start are not for this run. The board owns
+    // the request file; this service only reads it.
+    let mut handled = storage::read_json::<PanelCommand>(&command_path)
+        .ok()
+        .map(|command| command.requested_at);
     watch_for_commands(command_path.clone());
+    display.partial_mode = config.partial_mode;
+    status.partial_mode = Some(config.partial_mode.name().into());
+    let plans: Arc<Mutex<Option<Planned>>> = Arc::default();
+    let mut last_partial: Option<LastPartial> = None;
     let mut panel = Planner::default();
     // A manual full refresh: thorough (`true`) or fast.
     let mut forced_clean: Option<bool> = None;
@@ -184,7 +200,7 @@ fn main() -> Result<()> {
             panel.press();
         }
         if COMMAND.swap(false, Ordering::Relaxed)
-            && let Some(command) = take_command(&command_path)
+            && let Some(command) = take_command(&command_path, &mut handled)
         {
             eprintln!(
                 "Requested on the diagnostics page: {}",
@@ -201,10 +217,34 @@ fn main() -> Result<()> {
                 PanelAction::Full | PanelAction::Fast => {
                     panel.force_full();
                     forced_clean = Some(command.action == PanelAction::Full);
-                    status.pending = Some(command);
+                    status.pending = Some(command.clone());
                     event.kind = format!("{}-requested", command.action.name());
                 }
-                PanelAction::PartialTest => {
+                PanelAction::Clear => {
+                    let started = Instant::now();
+                    match display.clear() {
+                        Ok(()) => {
+                            let white = vec![WHITE; config.model.resolution().pixels()];
+                            panel.cleared(white, Utc::now());
+                            forced_clean = None;
+                            status.pending = None;
+                            event.ms = Some(started.elapsed().as_millis() as u64);
+                            event.busy_ms = Some(display.busy_ms());
+                            status.full_refreshes += 1;
+                            status.last_full_at = event.at;
+                            status.partials_since_full = 0;
+                        }
+                        Err(error) => event.error = Some(format!("{error:#}")),
+                    }
+                }
+                PanelAction::PartialTest
+                | PanelAction::PartialCard
+                | PanelAction::PartialReplay => {
+                    let default_mode = display.partial_mode;
+                    if let Some(mode) = command.mode.as_deref().and_then(PartialMode::parse) {
+                        display.partial_mode = mode;
+                    }
+                    event.mode = Some(display.partial_mode.name().into());
                     let test = if !config.model.partial() {
                         Err(anyhow::anyhow!(
                             "{} has no partial refresh",
@@ -217,8 +257,19 @@ fn main() -> Result<()> {
                         ))
                     } else {
                         last_test = Some(Instant::now());
-                        partial_test(&mut display, &panel, config.model.resolution(), &stop)
+                        match command.action {
+                            PanelAction::PartialCard => {
+                                partial_card(&mut display, &panel, config.model.resolution(), &stop)
+                            }
+                            PanelAction::PartialReplay => {
+                                partial_replay(&mut display, last_partial.as_ref(), &stop)
+                            }
+                            _ => {
+                                partial_test(&mut display, &panel, config.model.resolution(), &stop)
+                            }
+                        }
                     };
+                    display.partial_mode = default_mode;
                     match test {
                         Ok(report) => {
                             event.ms = Some(report.ms);
@@ -227,22 +278,36 @@ fn main() -> Result<()> {
                             event.pixels = Some(report.pixels);
                             status.partial_refreshes += 2;
                             status.partials_since_full += 2;
-                            status.last_kind = Some("partial-test".into());
+                            status.last_kind = Some(command.action.name().into());
                             status.last_busy_ms = Some(report.busy_ms);
                             status.last_partial_at = event.at;
                             eprintln!(
-                                "Partial test: {} windows, {} ms, BUSY {} ms",
-                                report.windows, report.ms, report.busy_ms
+                                "{}: {} windows, {} ms, BUSY {} ms, mode {}",
+                                command.action.name(),
+                                report.windows,
+                                report.ms,
+                                report.busy_ms,
+                                event.mode.as_deref().unwrap_or("?")
                             );
                         }
                         Err(error) => {
-                            eprintln!("Partial test: {error:#}");
+                            eprintln!("{}: {error:#}", command.action.name());
                             event.error = Some(format!("{error:#}"));
                         }
                     }
                 }
             }
             status.push(event);
+            storage::write_json(&config.status, &status)?;
+        }
+        // Countdowns for the diagnostics, worked out in the background.
+        if let Some(planned) = lock(&plans).take() {
+            [
+                status.next_partial_at,
+                status.next_fast_at,
+                status.next_full_at,
+            ] = planned.times;
+            status.planned_until = Some(planned.until);
             storage::write_json(&config.status, &status)?;
         }
         if heartbeat.elapsed() >= Duration::from_secs(60) {
@@ -333,6 +398,7 @@ fn main() -> Result<()> {
             busy_ms: Some(display.busy_ms()),
             windows,
             pixels,
+            mode: None,
             manual,
             station: decision
                 .data
@@ -357,6 +423,14 @@ fn main() -> Result<()> {
             },
         )?;
         let full = decision.step == Step::Full;
+        if let Step::Partial { frame, regions } = &decision.step {
+            last_partial = panel.shown().map(|before| LastPartial {
+                before: before.to_vec(),
+                after: frame.clone(),
+                regions: regions.clone(),
+            });
+        }
+        event.mode = (!full).then(|| display.partial_mode.name().into());
         let view = decision.view;
         let shown = decision.data.clone();
         let described = panel.record(decision, started_at, clean);
@@ -386,6 +460,11 @@ fn main() -> Result<()> {
         status.push(event);
         let wake = panel.next_wake(config.setup(), &shown, view, started_at, now);
         status.next_refresh_at = Some(wake);
+        status.full_allowed_at = panel.full_allowed_at();
+        status.clean_due_at = panel
+            .last_clean()
+            .map(|at| at + chrono::TimeDelta::from_std(CLEAN_INTERVAL).unwrap_or_default());
+        plan_ahead(&plans, &panel, &snapshot, config.setup(), palette, wake);
         storage::write_json(&config.status, &status)?;
         heartbeat = Instant::now();
         eprintln!(
@@ -409,10 +488,67 @@ struct TestReport {
     busy_ms: u64,
 }
 
+/// The last planned partial refresh: what the windows showed before and
+/// after.
+struct LastPartial {
+    before: Vec<u8>,
+    after: Vec<u8>,
+    regions: Vec<Region>,
+}
+
+/// Draws `test` over `shown` in partial windows, holds it for `hold`
+/// seconds and restores `shown`, both with partial refreshes.
+fn show_and_restore(
+    display: &mut Driver<LinuxIo>,
+    shown: &[u8],
+    test: &[u8],
+    regions: &[Region],
+    hold: u64,
+    stop: &AtomicBool,
+) -> Result<TestReport> {
+    let started = Instant::now();
+    display.draw(
+        test,
+        Refresh::Partial(Partial {
+            regions,
+            before: shown,
+        }),
+    )?;
+    let mut busy = display.busy_ms();
+    pause(stop, hold);
+    display.draw(
+        shown,
+        Refresh::Partial(Partial {
+            regions,
+            before: test,
+        }),
+    )?;
+    busy += display.busy_ms();
+    Ok(TestReport {
+        windows: regions.len(),
+        pixels: regions.iter().map(|region| region.pixels()).sum(),
+        ms: started.elapsed().as_millis() as u64,
+        busy_ms: busy,
+    })
+}
+
+/// Places to try a test window, clear of red: the list, then the header
+/// and the foot.
+fn test_places(resolution: Resolution, height: usize) -> [(usize, usize); 6] {
+    [
+        (resolution.width * 3 / 8, resolution.height / 2),
+        (resolution.width / 8, resolution.height * 5 / 8),
+        (resolution.width / 2, resolution.height * 3 / 4),
+        (resolution.width / 8, resolution.height / 4),
+        (resolution.width / 2, resolution.height / 8),
+        (0, resolution.height.saturating_sub(height)),
+    ]
+}
+
 /// Shows that partial refresh works both ways: inverts a black-and-white
 /// window of what the panel shows (black turning white and white black),
-/// holds it for three seconds, and restores it, both with partial
-/// refreshes. The planner's picture of the panel stays right.
+/// holds it for three seconds, and restores it. The planner's picture of
+/// the panel stays right.
 fn partial_test(
     display: &mut Driver<LinuxIo>,
     panel: &Planner,
@@ -424,16 +560,7 @@ fn partial_test(
         .context("nothing on the panel yet; wait for the first refresh")?
         .to_vec();
     let (window, height) = (resolution.width / 4 / 8 * 8, resolution.height / 8);
-    // Places to try, clear of red: the list, then the header and the foot.
-    let places = [
-        (resolution.width * 3 / 8, resolution.height / 2),
-        (resolution.width / 8, resolution.height * 5 / 8),
-        (resolution.width / 2, resolution.height * 3 / 4),
-        (resolution.width / 8, resolution.height / 4),
-        (resolution.width / 2, resolution.height / 8),
-        (0, resolution.height - height),
-    ];
-    for (left, top) in places {
+    for (left, top) in test_places(resolution, height) {
         let left = left / 8 * 8;
         let right = (left + window).min(resolution.width);
         let bottom = (top + height).min(resolution.height);
@@ -460,32 +587,98 @@ fn partial_test(
         if regions.is_empty() {
             continue;
         }
-        let started = Instant::now();
-        display.draw(
-            &test,
-            Refresh::Partial(Partial {
-                regions: &regions,
-                before: &shown,
-            }),
-        )?;
-        let mut busy = display.busy_ms();
-        pause(stop, 3);
-        display.draw(
-            &shown,
-            Refresh::Partial(Partial {
-                regions: &regions,
-                before: &test,
-            }),
-        )?;
-        busy += display.busy_ms();
-        return Ok(TestReport {
-            windows: regions.len(),
-            pixels: regions.iter().map(|region| region.pixels()).sum(),
-            ms: started.elapsed().as_millis() as u64,
-            busy_ms: busy,
-        });
+        return show_and_restore(display, &shown, &test, &regions, 3, stop);
     }
     anyhow::bail!("no black-and-white window to test; try after the next refresh")
+}
+
+/// Shows that partial refresh draws and removes new content: a card with
+/// a frame, stripes and the time over part of the board for five seconds.
+fn partial_card(
+    display: &mut Driver<LinuxIo>,
+    panel: &Planner,
+    resolution: Resolution,
+    stop: &AtomicBool,
+) -> Result<TestReport> {
+    let shown = panel
+        .shown()
+        .context("nothing on the panel yet; wait for the first refresh")?
+        .to_vec();
+    let (width, height) = (resolution.width / 2 / 8 * 8, 96.min(resolution.height));
+    let time = Utc::now()
+        .with_timezone(&chrono_tz::Europe::Berlin)
+        .format("%H:%M:%S")
+        .to_string();
+    let card = ding_departures::render::test_card(
+        width,
+        height,
+        &[
+            "Teilaktualisierung · partial refresh",
+            &format!("Test {time}"),
+        ],
+    );
+    for (left, top) in test_places(resolution, height) {
+        let left = left.min(resolution.width - width) / 8 * 8;
+        let top = top.min(resolution.height - height);
+        let mut test = shown.clone();
+        for y in 0..height {
+            let row = (top + y) * resolution.width + left;
+            test[row..row + width].copy_from_slice(&card[y * width..(y + 1) * width]);
+        }
+        let Some(regions) = windows(&shown, &test, resolution, MAX_WINDOWS) else {
+            continue;
+        };
+        if regions.is_empty() {
+            continue;
+        }
+        return show_and_restore(display, &shown, &test, &regions, 5, stop);
+    }
+    anyhow::bail!("no place clear of red for the test card; try after the next refresh")
+}
+
+/// Undoes the last planned partial refresh and makes it again: what
+/// changed then should change back and forth now.
+fn partial_replay(
+    display: &mut Driver<LinuxIo>,
+    last: Option<&LastPartial>,
+    stop: &AtomicBool,
+) -> Result<TestReport> {
+    let last = last.context("no partial refresh since the service started")?;
+    show_and_restore(display, &last.after, &last.before, &last.regions, 3, stop)
+}
+
+/// The countdowns' source: when each kind of refresh comes next.
+struct Planned {
+    times: [Option<Time>; 3],
+    until: Time,
+}
+
+/// Works out in the background when the next partial, fast full and
+/// thorough full refresh will be, from `wake` on for up to an hour.
+fn plan_ahead(
+    plans: &Arc<Mutex<Option<Planned>>>,
+    panel: &Planner,
+    snapshot: &Snapshot,
+    setup: Setup,
+    palette: Palette,
+    wake: Time,
+) {
+    // One at a time: on a slow Pi a run may take longer than a minute.
+    static PLANNING: AtomicBool = AtomicBool::new(false);
+    if PLANNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (plans, panel, snapshot) = (plans.clone(), panel.clone(), snapshot.clone());
+    thread::spawn(move || {
+        let until = wake + chrono::TimeDelta::hours(1);
+        let times = simulate::upcoming(&panel, &snapshot, setup, palette, wake, until);
+        *lock(&plans) = Some(Planned { times, until });
+        PLANNING.store(false, Ordering::Release);
+    });
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 /// Devices and GPIO lines, for the diagnostics.
@@ -506,11 +699,14 @@ fn wiring() -> String {
 /// Set by the command watcher; ends any pause.
 static COMMAND: AtomicBool = AtomicBool::new(false);
 
-/// Checks every second for a request from the diagnostics page.
+/// Checks every second whether the diagnostics page left a new request.
 fn watch_for_commands(path: PathBuf) {
     thread::spawn(move || {
+        let mut seen = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
         loop {
-            if path.exists() {
+            let modified = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+            if modified.is_some() && modified != seen {
+                seen = modified;
                 COMMAND.store(true, Ordering::Relaxed);
             }
             thread::sleep(Duration::from_secs(1));
@@ -518,28 +714,30 @@ fn watch_for_commands(path: PathBuf) {
     });
 }
 
-/// Reads and removes a request; requests older than ten minutes are
-/// dropped.
-fn take_command(path: &Path) -> Option<PanelCommand> {
-    let command = storage::read_json::<PanelCommand>(path);
-    let _ = fs::remove_file(path);
-    match command {
-        Ok(command) if Utc::now() - command.requested_at <= chrono::TimeDelta::minutes(10) => {
-            Some(command)
-        }
-        Ok(_) => None,
+/// Reads a new request; one already handled, or older than ten minutes,
+/// is dropped. The file stays: it belongs to the board.
+fn take_command(path: &Path, handled: &mut Option<Time>) -> Option<PanelCommand> {
+    let command = match storage::read_json::<PanelCommand>(path) {
+        Ok(command) => command,
         Err(error) => {
             eprintln!("Ignoring the panel request: {error:#}");
-            None
+            return None;
         }
+    };
+    if *handled == Some(command.requested_at)
+        || Utc::now() - command.requested_at > chrono::TimeDelta::minutes(10)
+    {
+        return None;
     }
+    *handled = Some(command.requested_at);
+    Some(command)
 }
 
 /// Waits until the next refresh. Every minute from 15 minutes before
 /// leaving; otherwise every 2:30 or 5 minutes, brought forward to the next
 /// minute by new data, by a departure coming within 25 or 15 minutes, or by
 /// red from new data that has waited long enough. `snapshot` is the data
-/// shown, without the dropped rows.
+/// shown, without the dropped rows; `wake` the planner's next wake.
 fn wait_for_next(
     stop: &AtomicBool,
     config: &Config,

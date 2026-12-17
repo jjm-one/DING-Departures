@@ -402,6 +402,22 @@ impl Planner {
         self.forced = true;
     }
 
+    /// The panel was wiped white at `at`: it shows `frame` now, rested from
+    /// then, and the board returns with the next full refresh allowed.
+    pub fn cleared(&mut self, frame: Vec<u8>, at: Time) {
+        self.shown = Some(frame);
+        self.last_full = Some(at);
+        self.last_clean = Some(at);
+        self.partials = 0;
+        self.basis = None;
+        self.forced = true;
+    }
+
+    /// When the last thorough full refresh started.
+    pub fn last_clean(&self) -> Option<Time> {
+        self.last_clean
+    }
+
     /// Whether a full refresh asked for by hand is waiting.
     pub fn forced(&self) -> bool {
         self.forced
