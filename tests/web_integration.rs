@@ -447,9 +447,17 @@ fn diagnostics_buttons_leave_requests_for_the_panel() {
         stream.read_to_string(&mut result).unwrap();
         result
     };
-    let same = "Sec-Fetch-Site: same-origin\r\n";
-    // Without the panel service there is nobody to ask.
-    assert!(post(same, "action=full").starts_with("HTTP/1.1 409"));
+    // The form's token comes from the page.
+    let token = |page: &str| {
+        page.split("name=\"token\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .map(str::to_owned)
+    };
+    // Without the panel service there are no buttons and nobody to ask.
+    let (_, page) = server.get("/debug", None, "");
+    assert!(token(&String::from_utf8(page).unwrap()).is_none());
+    assert!(post("", "token=x&action=full").starts_with("HTTP/1.1 403"));
     let now = chrono::Utc::now();
     let status = serde_json::json!({
         "schema": "ding-station-display.panel", "version": 1,
@@ -463,25 +471,39 @@ fn diagnostics_buttons_leave_requests_for_the_panel() {
     });
     fs::write(server.directory.join("status.json"), status.to_string()).unwrap();
     let command = server.directory.join("command.json");
-    // Another site may not ask; nor may an unknown action.
-    assert!(post("Sec-Fetch-Site: cross-site\r\n", "action=full").starts_with("HTTP/1.1 403"));
-    assert!(post("Origin: http://evil.example\r\n", "action=full").starts_with("HTTP/1.1 403"));
-    assert!(post(same, "action=explode").starts_with("HTTP/1.1 400"));
+    let (_, page) = server.get("/debug", None, "");
+    let token = token(&String::from_utf8(page).unwrap()).unwrap();
+    let form = |action: &str| format!("token={token}&action={action}");
+    // Another site may not ask, nor anyone without the page's token; nor
+    // may an unknown action.
+    assert!(post("Sec-Fetch-Site: cross-site\r\n", &form("full")).starts_with("HTTP/1.1 403"));
+    assert!(post("Origin: http://evil.example\r\n", &form("full")).starts_with("HTTP/1.1 403"));
+    assert!(post("", "token=guess&action=full").starts_with("HTTP/1.1 403"));
+    assert!(post("", &form("explode")).starts_with("HTTP/1.1 400"));
     assert!(!command.exists());
-    let answer = post(same, "action=partial-test");
+    // Plain HTTP on the LAN: no Sec-Fetch-Site, and `Origin: null` with
+    // the site's referrer policy.
+    let answer = post("Origin: null\r\n", &form("partial-test"));
     assert!(answer.starts_with("HTTP/1.1 303"), "{answer}");
+    assert!(answer.contains("/debug?sent=partial-test"), "{answer}");
     let request: serde_json::Value = serde_json::from_slice(&fs::read(&command).unwrap()).unwrap();
     assert_eq!(request["action"], "partial-test");
-    let origin = format!("Origin: http://127.0.0.1:{}\r\n", server.port);
-    assert!(post(&origin, "action=fast").starts_with("HTTP/1.1 303"));
-    // The page offers the buttons and flags a refresh without BUSY.
-    let (_, page) = server.get("/debug", None, "");
+    let origin = format!(
+        "Origin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\n",
+        server.port
+    );
+    assert!(post(&origin, &form("fast")).starts_with("HTTP/1.1 303"));
+    // The page confirms, offers the buttons and flags a refresh without
+    // BUSY.
+    let at = chrono::Utc::now().timestamp();
+    let (_, page) = server.get(&format!("/debug?sent=fast&at={at}"), None, "");
     let page = String::from_utf8(page).unwrap();
     for expected in [
         "action=\"/panel/command\"",
         "value=\"partial-test\"",
         "Recent panel activity",
         "probably had no effect",
+        "Requested: fast full",
     ] {
         assert!(page.contains(expected), "missing {expected:?}");
     }

@@ -60,6 +60,26 @@ fn answer(mut stream: TcpStream, departures: &AtomicUsize, searches: &AtomicUsiz
         .next()
         .unwrap_or_default()
         .to_owned();
+    if line.contains("/gtfs.zip") {
+        // NVBW's archive: unchanged once the relay has it.
+        if String::from_utf8_lossy(&request).contains("If-None-Match: \"v1\"")
+            || String::from_utf8_lossy(&request).contains("if-none-match: \"v1\"")
+        {
+            let _ = write!(
+                stream,
+                "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n"
+            );
+            return;
+        }
+        let archive = gtfs_archive();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nETag: \"v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            archive.len()
+        );
+        let _ = stream.write_all(&archive);
+        return;
+    }
     let (status, extra, body) = if line.contains("/XML_DM_REQUEST") {
         departures.fetch_add(1, Ordering::SeqCst);
         if line.contains("1351") {
@@ -117,6 +137,43 @@ fn answer(mut stream: TcpStream, departures: &AtomicUsize, searches: &AtomicUsiz
     );
 }
 
+/// A tiny GTFS archive: two departures a day at Ehinger Tor, every day.
+fn gtfs_archive() -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, content) in [
+        (
+            "stops.txt",
+            "stop_id,stop_name,parent_station,platform_code\n\
+             de:08421:1350,Ulm Ehinger Tor,,\n\
+             de:08421:1350:1:A,Ulm Ehinger Tor Bstg A,de:08421:1350,A\n",
+        ),
+        (
+            "routes.txt",
+            "route_id,route_short_name,route_long_name,route_type\nr2,2,,0\n",
+        ),
+        (
+            "trips.txt",
+            "route_id,service_id,trip_id,trip_headsign\nr2,daily,t1,Kuhberg\nr2,daily,t2,Kuhberg\nr2,old,t3,Kuhberg\n",
+        ),
+        (
+            "stop_times.txt",
+            "trip_id,stop_id,departure_time\nt1,de:08421:1350:1:A,08:00:00\nt2,de:08421:1350:1:A,20:00:00\nt3,de:08421:1350:1:A,09:00:00\n",
+        ),
+        (
+            "calendar.txt",
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n\
+             daily,1,1,1,1,1,1,1,20200101,20991231\n\
+             old,1,1,1,1,1,1,1,20100101,20101231\n",
+        ),
+    ] {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(content.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
 struct Server {
     child: Child,
     port: u16,
@@ -161,7 +218,11 @@ impl Server {
                 "PUBLIC_WEB_SWU_BASE",
                 format!("http://127.0.0.1:{}/mobility/v1", ding.port),
             )
-            .env("PUBLIC_WEB_DATA", root.join("data"));
+            .env("PUBLIC_WEB_DATA", root.join("data"))
+            .env(
+                "PUBLIC_WEB_TIMETABLE",
+                format!("http://127.0.0.1:{}/gtfs.zip", ding.port),
+            );
         let (child, port) = spawn_on_free_port(command);
         let server = Self { child, port, root };
         for _ in 0..100 {
@@ -479,4 +540,50 @@ fn distinct_clients_are_counted_and_logged_without_their_ids() {
         "{log}"
     );
     assert!(!log.contains(a) && !log.contains(b));
+}
+
+#[test]
+fn stop_timetables_come_from_the_archive_for_offline_boards() {
+    let ding = Ding::start();
+    let server = Server::start(&ding);
+    let path = "/api/v1/timetable?stop=de:08421:1350";
+    // The archive is downloaded at start.
+    let mut answer = server.get(path, "");
+    for _ in 0..100 {
+        if answer.0.starts_with("http/1.1 200") {
+            break;
+        }
+        assert!(answer.0.starts_with("http/1.1 503"), "{}", answer.0);
+        thread::sleep(Duration::from_millis(50));
+        answer = server.get(path, "");
+    }
+    let (head, body) = answer;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("x-cache: fetched"));
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["stop"], "de:08421:1350");
+    assert_eq!(json["schedule"]["name"], "Ulm Ehinger Tor");
+    // Only services running in the two weeks are sent.
+    let calls = json["schedule"]["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|call| call["service"] == "daily"));
+    assert_eq!(json["schedule"]["ends"], json["to"]);
+    // Read once, then served from memory; unknown stops are a 404.
+    assert!(server.get(path, "").0.contains("x-cache: hit"));
+    assert!(
+        server
+            .get("/api/v1/timetable?stop=de:08421:9999", "")
+            .0
+            .starts_with("http/1.1 404")
+    );
+    assert!(
+        server
+            .get("/api/v1/timetable?stop=nope", "")
+            .0
+            .starts_with("http/1.1 400")
+    );
+    let (_, status) = server.get("/api/v1/status", "");
+    let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
+    assert_eq!(status["timetable"]["available"], true);
+    assert_eq!(status["timetable"]["reads"], 2);
 }

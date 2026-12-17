@@ -10,6 +10,7 @@ Use the version in the URL to choose the request and response contract. Response
 | ------ | ----------------------------------------------------- | --------------------------------------------------------------------- |
 | Public | `/api/v1/departures?stop=<id>&lang=<de\|en>`          | DING departure JSON.                                                  |
 | Public | `/api/v1/swu?stop=<id>`                               | SWU departure JSON for a DING stop ID; 404 outside SWU's network.     |
+| Public | `/api/v1/timetable?stop=<id>`                         | The stop's GTFS timetable for 15 days from yesterday; 503 until read. |
 | Public | `/api/v1/stops?q=<name>&lang=<de\|en>`                | DING stop-search JSON.                                                |
 | Public | `/api/v1/status`                                      | Relay diagnostics JSON with `api_version`.                            |
 | Local  | `/api/v1/dataset`                                     | Dataset JSON with its own `schema` and `version`.                     |

@@ -10,8 +10,29 @@ use ding_departures::{
     config::{Language, Palette, Station},
     feed,
     model::{Board, DATA_SCHEMA, DATA_VERSION, Pull, Snapshot, Source, Time},
+    timetable::Schedule,
 };
 use serde_json::Value;
+use std::{borrow::Cow, rc::Rc};
+
+/// A stop's timetable for offline boards, as the relay sends it.
+#[derive(Clone, Debug)]
+pub struct Offline {
+    /// The schedule, for some two weeks from yesterday.
+    pub schedule: Rc<Schedule>,
+    /// When the relay read it from the timetable.
+    pub generated_at: Option<Time>,
+}
+
+impl Offline {
+    /// Reads the relay's answer (`/api/v1/timetable`).
+    pub fn parse(json: &Value) -> anyhow::Result<Self> {
+        Ok(Self {
+            schedule: Rc::new(serde_json::from_value(json["schedule"].clone())?),
+            generated_at: json["generated_at"].as_str().and_then(|at| at.parse().ok()),
+        })
+    }
+}
 
 /// Data older than this shows as stale on the board.
 pub const STALE_AFTER: TimeDelta = TimeDelta::minutes(3);
@@ -46,6 +67,14 @@ pub struct StopState {
     /// The relay knows this stop in SWU's network: it answered other than
     /// "not SWU's".
     pub swu_covered: bool,
+    /// The stop's timetable, for boards while DING and the relay fail.
+    pub offline: Option<Offline>,
+    /// When the timetable was last asked for (page clock, ms).
+    pub offline_asked_ms: Option<f64>,
+    /// Whether a timetable request runs.
+    pub offline_loading: bool,
+    /// Why the last timetable request failed.
+    pub offline_error: Option<String>,
 }
 
 impl StopState {
@@ -69,19 +98,74 @@ impl StopState {
     }
 }
 
-/// Builds the board for `stop` from DING's departure monitor answer,
-/// fetched by the relay at `fetched_at`. It keeps departures DING sent on
-/// in the last minutes, for `StopState::sharpen` to revive with SWU's times
-/// or drop.
-pub fn board(
-    stop: &SavedStop,
-    walk_lead_minutes: u16,
-    run_minutes: u16,
-    payload: &Value,
-    fetched_at: Time,
-    now: Time,
-) -> anyhow::Result<Board> {
-    let station = Station {
+/// How often a stop's timetable is asked for again: it covers two weeks.
+pub const OFFLINE_REFRESH_MS: f64 = 12.0 * 3600.0 * 1000.0;
+/// After a failed timetable request.
+pub const OFFLINE_RETRY_MS: f64 = 10.0 * 60.0 * 1000.0;
+
+impl StopState {
+    /// Whether to ask for the stop's timetable now (`now_ms`: page clock).
+    pub fn offline_due(&self, now_ms: f64) -> bool {
+        if self.offline_loading {
+            return false;
+        }
+        let wait = if self.offline.is_some() && self.offline_error.is_none() {
+            OFFLINE_REFRESH_MS
+        } else {
+            OFFLINE_RETRY_MS
+        };
+        self.offline_asked_ms
+            .is_none_or(|asked| now_ms - asked >= wait)
+    }
+
+    /// The board to show at `now`: the live one while it is current; one
+    /// from the stop's timetable (marked offline) when there is no live
+    /// board or the last request failed; otherwise the last live one, which
+    /// reads "as scheduled" until the next answer (a tab coming back from
+    /// the background, say).
+    pub fn shown(
+        &self,
+        stop: &SavedStop,
+        walk_lead_minutes: u16,
+        run_minutes: u16,
+        now: Time,
+    ) -> Option<Cow<'_, Board>> {
+        if let Some(board) = self.board.as_ref().filter(|board| now < board.stale_at) {
+            return Some(Cow::Borrowed(board));
+        }
+        let failing = self.board.is_none() || self.pull.consecutive_failures > 0;
+        if let Some(offline) = self
+            .offline
+            .as_ref()
+            .filter(|offline| failing && offline.schedule.covers(now))
+        {
+            let station = station(stop, walk_lead_minutes, run_minutes);
+            let (lines, departures) = offline.schedule.upcoming(&station, now);
+            let live = self.board.as_ref();
+            return Some(Cow::Owned(Board {
+                id: stop.id.clone(),
+                name: stop.title(),
+                walk_minutes: stop.effective_walk_minutes(),
+                walk_lead_minutes,
+                run_minutes,
+                too_late: stop.too_late,
+                source: Source::Timetable,
+                stale_at: now + TimeDelta::days(1),
+                timetable_through: Some(offline.schedule.ends),
+                lines,
+                departures,
+                notices: live.map(|board| board.notices.clone()).unwrap_or_default(),
+                pull: live.map_or_else(|| self.pull.clone(), |board| board.pull.clone()),
+                live_missing: Vec::new(),
+            }));
+        }
+        self.board.as_ref().map(Cow::Borrowed)
+    }
+}
+
+/// The station settings DING's answers and the timetable are read with.
+pub fn station(stop: &SavedStop, walk_lead_minutes: u16, run_minutes: u16) -> Station {
+    Station {
         id: stop.id.clone(),
         name: Some(stop.title()),
         lines: stop
@@ -108,7 +192,22 @@ pub fn board(
         default: false,
         walk_lead: walk_lead_minutes,
         run: run_minutes,
-    };
+    }
+}
+
+/// Builds the board for `stop` from DING's departure monitor answer,
+/// fetched by the relay at `fetched_at`. It keeps departures DING sent on
+/// in the last minutes, for `StopState::sharpen` to revive with SWU's times
+/// or drop.
+pub fn board(
+    stop: &SavedStop,
+    walk_lead_minutes: u16,
+    run_minutes: u16,
+    payload: &Value,
+    fetched_at: Time,
+    now: Time,
+) -> anyhow::Result<Board> {
+    let station = station(stop, walk_lead_minutes, run_minutes);
     let live = feed::parse_from(payload, &station, now, now - feed::swu::GRACE)?;
     Ok(Board {
         id: stop.id.clone(),
@@ -289,6 +388,79 @@ mod tests {
 
     /// Monday 14 December 2026, 15:12:30 at Ehinger Tor: DING's answer and
     /// SWU's real answer from that afternoon.
+    #[test]
+    fn the_offline_timetable_stands_in_when_dings_answers_fail() {
+        let now: Time = "2026-12-17T11:30:00Z".parse().unwrap();
+        let answer = serde_json::json!({
+            "api_version": 1, "stop": "de:08421:1350", "generated_at": now,
+            "schedule": {
+                "name": "Ulm Ehinger Tor", "ends": "2026-12-30",
+                "calls": [
+                    {"service": "daily", "seconds": 46_800, "line": "2", "destination": "Kuhberg",
+                     "platform": "A", "vehicle": "tram"},
+                    {"service": "daily", "seconds": 50_400, "line": "4", "destination": "Böfingen",
+                     "platform": "B", "vehicle": "tram"}
+                ],
+                "calendar": {"daily": {"start": "2026-12-01", "end": "2026-12-30",
+                    "days": [true, true, true, true, true, true, true]}},
+                "exceptions": {}
+            }
+        });
+        let offline = Offline::parse(&answer).unwrap();
+        assert_eq!(offline.generated_at, Some(now));
+        let mut state = StopState {
+            offline: Some(offline),
+            ..StopState::default()
+        };
+        // Nothing from DING yet: the timetable, 13:00 and 14:00 local time.
+        let shown = state.shown(&stop(), LEAD, RUN, now).unwrap();
+        assert_eq!(shown.source, Source::Timetable);
+        assert_eq!(shown.timetable_through, Some("2026-12-30".parse().unwrap()));
+        let lines: Vec<&str> = shown
+            .departures
+            .iter()
+            .take(2)
+            .map(|row| row.line.as_str())
+            .collect();
+        assert_eq!(lines, ["2", "4"]);
+        assert!(
+            shown
+                .departures
+                .iter()
+                .all(|row| row.predicted_at.is_none())
+        );
+        // A current live board wins.
+        let ding = serde_json::json!({
+            "dm": {"points": {"point": {"name": "Ehinger Tor", "ref": {"gid": "de:08421:1350"}}}},
+            "departureList": []
+        });
+        let live = board(&stop(), LEAD, RUN, &ding, now, now).unwrap();
+        state.succeeded(live, now, 10, 100, false, None);
+        assert_eq!(
+            state.shown(&stop(), LEAD, RUN, now).unwrap().source,
+            Source::Ding
+        );
+        // Stale but not failing (a tab back from the background): the last
+        // live board until the next answer.
+        let later = now + TimeDelta::hours(1);
+        assert_eq!(
+            state.shown(&stop(), LEAD, RUN, later).unwrap().source,
+            Source::Ding
+        );
+        // Stale and failing: the timetable again; past its end: the last
+        // live board.
+        state.failed("offline".into(), 10, None);
+        assert_eq!(
+            state.shown(&stop(), LEAD, RUN, later).unwrap().source,
+            Source::Timetable
+        );
+        let january: Time = "2027-01-02T12:00:00Z".parse().unwrap();
+        assert_eq!(
+            state.shown(&stop(), LEAD, RUN, january).unwrap().source,
+            Source::Ding
+        );
+    }
+
     #[test]
     fn only_stops_in_swus_network_miss_swu_live_times() {
         let ding = serde_json::json!({

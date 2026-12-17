@@ -16,13 +16,15 @@ default-members = ["."]
 
 [features]
 default = ["collector", "web", "spi", "public-web"]
-collector = ["feed", "dep:reqwest", "dep:rustls", "dep:csv", "dep:zip", "dep:httpdate"]
+collector = ["feed", "gtfs", "dep:reqwest", "dep:rustls", "dep:httpdate"]
+# Reading NVBW's GTFS timetable.
+gtfs = ["dep:csv", "dep:zip"]
 # Parsing DING's answers, also in the browser app.
 feed = ["dep:html-escape"]
 web = ["render", "dep:axum", "dep:png", "dep:rustix", "dep:tokio", "tokio/sync"]
 spi = ["render", "dep:gpiocdev", "dep:spidev", "dep:signal-hook"]
 render = ["dep:tiny-skia", "dep:skrifa", "dep:harfrust"]
-public-web = ["feed", "dep:axum", "dep:tokio", "dep:reqwest", "dep:rustls", "dep:flate2", "dep:httpdate", "tokio/sync", "tokio/time"]
+public-web = ["feed", "gtfs", "dep:axum", "dep:tokio", "dep:reqwest", "dep:rustls", "dep:flate2", "dep:httpdate", "tokio/sync", "tokio/time"]
 
 [[bin]]
 name = "collector"

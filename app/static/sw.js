@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // Keeps the app available offline. Departures (/api/) always come from the
-// network; the app shows the last ones it has when that fails.
+// network; the app shows the last ones it has when that fails. Stop
+// timetables (/api/v1/timetable) come from the network too, but the last
+// one of each stop is kept, across app updates, for boards without a
+// network or a server.
 const VERSION = "__VERSION__";
 const CACHE = `ding-app-${VERSION}`;
+const TIMETABLES = "ding-timetables";
 const FILES = [
   "/",
   "/app.css",
@@ -46,8 +50,32 @@ self.addEventListener("activate", (event) => {
   );
 });
 
+// Network first; the kept copy when the network or the server fails.
+function timetable(request) {
+  const kept = () =>
+    caches.open(TIMETABLES).then((cache) => cache.match(request, { ignoreVary: true }));
+  return fetch(request)
+    .then((response) => {
+      if (response.ok) {
+        const copy = response.clone();
+        caches.open(TIMETABLES).then((cache) => cache.put(request, copy));
+        return response;
+      }
+      return kept().then((hit) => hit || response);
+    })
+    .catch(() => kept().then((hit) => hit || Response.error()));
+}
+
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
+  if (
+    event.request.method === "GET" &&
+    url.origin === self.location.origin &&
+    url.pathname === "/api/v1/timetable"
+  ) {
+    event.respondWith(timetable(event.request));
+    return;
+  }
   if (
     event.request.method !== "GET" ||
     url.origin !== self.location.origin ||

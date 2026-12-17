@@ -129,22 +129,30 @@ pub async fn command(
             .and_then(|value: &axum::http::HeaderValue| value.to_str().ok())
             .unwrap_or("")
     };
+    // Over plain HTTP on the LAN browsers send no Sec-Fetch-Site and, with
+    // this site's referrer policy, `Origin: null`: the form's token proves
+    // the request comes from the diagnostics page. The headers still turn
+    // away other sites where browsers send them.
     let host = header("host");
     let origin = header("origin");
-    let same_site = match header("sec-fetch-site") {
-        "" => origin
-            .split_once("://")
-            .is_some_and(|(_, rest)| rest == host),
-        site => site == "same-origin",
+    let cross_site = matches!(header("sec-fetch-site"), "cross-site" | "same-site")
+        || (!origin.is_empty()
+            && origin != "null"
+            && origin
+                .split_once("://")
+                .is_none_or(|(_, rest)| rest != host));
+    let field = |name: &str| {
+        body.split('&')
+            .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
     };
-    if !same_site {
-        return (StatusCode::FORBIDDEN, "Requests only from this page").into_response();
+    if cross_site || field("token") != Some(web.command_token.as_str()) {
+        return (
+            StatusCode::FORBIDDEN,
+            "Requests only from the diagnostics page: reload it and try again",
+        )
+            .into_response();
     }
-    let Some(action) = body
-        .split('&')
-        .find_map(|pair| pair.strip_prefix("action="))
-        .and_then(health::PanelAction::parse)
-    else {
+    let Some(action) = field("action").and_then(health::PanelAction::parse) else {
         return (StatusCode::BAD_REQUEST, "Unknown action").into_response();
     };
     if panel_status(&web).is_none() {
@@ -163,9 +171,14 @@ pub async fn command(
         )
             .into_response();
     }
+    let location = format!(
+        "/debug?sent={}&at={}#panel",
+        action.name(),
+        Utc::now().timestamp()
+    );
     (
         StatusCode::SEE_OTHER,
-        [(axum::http::header::LOCATION, "/debug#panel")],
+        [(axum::http::header::LOCATION, location)],
     )
         .into_response()
 }
@@ -471,24 +484,40 @@ fn text(key: &str, value: impl Into<String>) -> Row {
     Row::Text(key.into(), value.into())
 }
 
-/// Buttons that ask the panel service for a refresh. Full refreshes wait
-/// for the panel's rest between them; the partial test inverts a window
-/// and restores it.
-fn panel_controls(html: &mut String, words: &Words, status: &PanelStatus) {
+/// Buttons that ask the panel service for a refresh, with what each does
+/// and whether one waits. Full refreshes wait for the panel's rest between
+/// them; the partial test inverts a window and restores it. `sent`: the
+/// action just requested, confirmed above the buttons.
+fn panel_controls(
+    html: &mut String,
+    words: &Words,
+    status: &PanelStatus,
+    token: &str,
+    sent: Option<&str>,
+) {
     let t = |de, en| words.t(de, en);
-    let mut buttons = vec![
+    let rest = status
+        .last_full_at
+        .map(|at| at + TimeDelta::seconds(178))
+        .filter(|at| *at > words.now);
+    let rest_note =
+        rest.map(|at| format!("{} {}", t("frühestens", "not before"), words.when(Some(at))));
+    let mut buttons: Vec<(&str, &str, String)> = vec![
         (
             "full",
             t("Volle Aktualisierung", "Full refresh"),
-            t(
-                "Gründlich, gegen Geisterbilder; wartet die Ruhezeit ab",
-                "Thorough, clears ghosting; waits for the panel's rest",
-            ),
+            rest_note.clone().unwrap_or_else(|| {
+                t(
+                    "Gründlich, entfernt Geisterbilder",
+                    "Thorough, clears ghosting",
+                )
+                .into()
+            }),
         ),
         (
             "fast",
             t("Schnelle volle Aktualisierung", "Fast full refresh"),
-            t("Wartet die Ruhezeit ab", "Waits for the panel's rest"),
+            rest_note.unwrap_or_else(|| t("Schneller, mit Rot", "Quicker, with red").into()),
         ),
     ];
     if status.supports_partial {
@@ -496,32 +525,56 @@ fn panel_controls(html: &mut String, words: &Words, status: &PanelStatus) {
             "partial-test",
             t("Teilaktualisierung testen", "Test partial refresh"),
             t(
-                "Kehrt ein Feld 3 s lang um und stellt es wieder her",
-                "Inverts a window for 3 s and restores it",
-            ),
+                "Feld 3 s umkehren und wiederherstellen",
+                "Invert a window for 3 s, then restore it",
+            )
+            .into(),
         ));
     }
     buttons.push((
         "next",
         t("Nächste Haltestelle", "Next stop"),
-        t("Wie der Knopf", "Like the button"),
+        t("Wie der Knopf am Gerät", "Like the button on the device").into(),
     ));
     html.push_str(&format!(
-        "<section class=\"diagnostic-card\" id=\"panel\"><h2>{}</h2><form class=\"panel-controls\" method=\"post\" action=\"/panel/command\">",
+        "<section class=\"diagnostic-card\" id=\"panel\"><h2>{}</h2>",
         escape(t("E-Paper steuern", "Control the e-paper"))
+    ));
+    if let Some(action) = sent {
+        html.push_str(&format!(
+            "<p class=\"panel-sent\" role=\"status\">{} {}</p>",
+            escape(t("Angefordert:", "Requested:")),
+            escape(&words.refresh_kind(action))
+        ));
+    }
+    if let Some(command) = status.pending {
+        html.push_str(&format!(
+            "<p class=\"panel-sent\">{} {} · {}</p>",
+            escape(t("Wartet:", "Waiting:")),
+            escape(&words.refresh_kind(command.action.name())),
+            escape(&rest.map_or_else(
+                || t("beim nächsten Durchlauf", "at the next round").to_owned(),
+                |at| format!("{} {}", t("ab", "from"), words.when(Some(at)))
+            ))
+        ));
+    }
+    html.push_str("<form class=\"panel-controls\" method=\"post\" action=\"/panel/command\">");
+    html.push_str(&format!(
+        "<input type=\"hidden\" name=\"token\" value=\"{}\">",
+        escape(token)
     ));
     for (action, label, hint) in buttons {
         html.push_str(&format!(
-            "<button type=\"submit\" name=\"action\" value=\"{action}\" title=\"{}\">{}</button>",
-            escape(hint),
-            escape(label)
+            "<button type=\"submit\" name=\"action\" value=\"{action}\"><span>{}</span><small>{}</small></button>",
+            escape(label),
+            escape(&hint)
         ));
     }
     html.push_str(&format!(
         "</form><p class=\"panel-hint\">{}</p></section>",
         escape(t(
-            "Die Anzeige holt Anfragen innerhalb einer Sekunde ab. Das Ergebnis erscheint unten.",
-            "The panel picks requests up within a second. The result appears below.",
+            "Die Anzeige übernimmt Anfragen innerhalb einer Sekunde; das Ergebnis steht unter „Letzte Vorgänge“. Zwischen vollen Aktualisierungen braucht das Panel 3 Minuten Ruhe.",
+            "The panel picks requests up within a second; the result appears under “Recent panel activity”. The panel needs 3 minutes of rest between full refreshes.",
         ))
     ));
 }
@@ -533,7 +586,7 @@ fn panel_events(html: &mut String, words: &Words, status: &PanelStatus) {
         return;
     }
     html.push_str(&format!(
-        "<section class=\"diagnostic-card\"><h2>{}</h2><table class=\"panel-events\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>BUSY</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+        "<section class=\"diagnostic-card\"><h2>{}</h2><div class=\"table-scroll\"><table class=\"panel-events\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>BUSY</th><th>{}</th><th>{}</th></tr></thead><tbody>",
         escape(t("Letzte Vorgänge der Anzeige", "Recent panel activity")),
         escape(t("Zeit", "Time")),
         escape(t("Art", "Kind")),
@@ -574,7 +627,7 @@ fn panel_events(html: &mut String, words: &Words, status: &PanelStatus) {
             escape(&note),
         ));
     }
-    html.push_str("</tbody></table></section>");
+    html.push_str("</tbody></table></div></section>");
 }
 
 fn section(html: &mut String, words: &Words, title: &str, rows: &[Row]) {
@@ -620,7 +673,19 @@ fn counts(words: &Words, counts: Counts) -> String {
     )
 }
 
-pub async fn page(State(web): State<Arc<Web>>) -> Response {
+/// `/debug?sent=<action>&at=<unix seconds>`: the confirmation after a
+/// panel button, shown for a minute.
+#[derive(serde::Deserialize, Default)]
+pub struct Sent {
+    sent: Option<String>,
+    at: Option<i64>,
+}
+
+pub async fn page(
+    State(web): State<Arc<Web>>,
+    sent: Result<axum::extract::Query<Sent>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let sent = sent.map(|query| query.0).unwrap_or_default();
     let memory = web.read();
     let now = Utc::now();
     let lang = memory
@@ -888,7 +953,13 @@ pub async fn page(State(web): State<Arc<Web>>) -> Response {
                 ),
             ],
         );
-        panel_controls(&mut html, &words, status);
+        let confirmed = sent
+            .sent
+            .as_deref()
+            .and_then(health::PanelAction::parse)
+            .filter(|_| sent.at.is_some_and(|at| (now.timestamp() - at).abs() < 60))
+            .map(health::PanelAction::name);
+        panel_controls(&mut html, &words, status, &web.command_token, confirmed);
         panel_events(&mut html, &words, status);
     }
 

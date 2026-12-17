@@ -14,7 +14,7 @@ use chrono::{TimeDelta, Utc};
 use ding_departures::{
     config::{Language, TooLate},
     icons,
-    model::{Board, Departure, Time, Vehicle, clock},
+    model::{Board, Departure, Source, Time, Vehicle, clock},
 };
 use serde_json::Value;
 use web_sys::Element;
@@ -207,9 +207,23 @@ fn departure_item(
 fn status_line(app: &App, id: &str) -> Element {
     let language = app.settings.language;
     let state = app.stops.get(id);
-    let board = state.and_then(|state| state.board.as_ref());
     let now = Utc::now();
+    let shown = shown_board(app, id, now);
+    let board = shown.as_deref();
     let (class, text) = match (state, board) {
+        (_, Some(board)) if board.source == Source::Timetable => (
+            "status error",
+            format!(
+                "{} · {} {}",
+                t(language, "Offline-Fahrplan", "Offline timetable"),
+                t(language, "Stand", "Updated"),
+                board
+                    .pull
+                    .succeeded_at
+                    .map(clock)
+                    .unwrap_or_else(|| "–".into())
+            ),
+        ),
         (Some(state), _)
             if state.pull.consecutive_failures > 0
                 && board.is_none_or(|board| now >= board.stale_at) =>
@@ -263,11 +277,8 @@ fn status_line(app: &App, id: &str) -> Element {
 fn card(app: &App, stop: &SavedStop, index: usize) -> Element {
     let language = app.settings.language;
     let now = Utc::now();
-    let board: Option<&Board> = app
-        .stops
-        .get(&stop.id)
-        .and_then(|state| state.board.as_ref());
-    let shown = board.map(|board| board.as_shown(now));
+    let shown = shown_board(app, &stop.id, now);
+    let board: Option<&Board> = shown.as_deref();
     let rows: Vec<Element> = shown
         .as_deref()
         .map(|board| {
@@ -468,11 +479,7 @@ pub fn board_text(app: &App) -> Element {
         .settings
         .stop(id)
         .and_then(SavedStop::effective_walk_minutes);
-    let rows: Vec<Element> = app
-        .stops
-        .get(id)
-        .and_then(|state| state.board.as_ref())
-        .map(|board| board.as_shown(now))
+    let rows: Vec<Element> = shown_board(app, id, now)
         .map(|board| {
             board
                 .departures
@@ -495,6 +502,19 @@ fn control(action: &str, path: &str, label: &str) -> E {
         .attr("aria-label", label)
         .attr("title", label)
         .child(icon(path))
+}
+
+/// The board shown for a stop at `now`: live, from the offline timetable,
+/// or the last one, as on the canvas.
+fn shown_board<'a>(app: &'a App, id: &str, now: Time) -> Option<std::borrow::Cow<'a, Board>> {
+    let stop = app.settings.stop(id)?;
+    let state = app.stops.get(id)?;
+    state
+        .shown(stop, app.settings.walk_lead(), app.settings.run(), now)
+        .map(|board| match board {
+            std::borrow::Cow::Borrowed(board) => board.as_shown(now),
+            std::borrow::Cow::Owned(board) => std::borrow::Cow::Owned(board),
+        })
 }
 
 /// Buttons to turn and pause the notice pages, shown with several pages.
@@ -1869,6 +1889,30 @@ pub fn debug_sections(app: &App) -> Vec<Element> {
                         number(&counters["limited_swu"])
                     ),
                 ),
+                row(
+                    t(
+                        language,
+                        "Offline-Fahrplan des Servers",
+                        "Server's offline timetable",
+                    ),
+                    match &status["timetable"] {
+                        Value::Null => t(language, "aus", "off").into(),
+                        timetable if timetable["available"] == true => format!(
+                            "{} {} · {} {}",
+                            t(language, "geladen", "loaded"),
+                            timetable["downloaded_at"]
+                                .as_str()
+                                .and_then(|at| at.parse::<Time>().ok())
+                                .map_or("–".into(), clock),
+                            number(&timetable["cached_stops"]),
+                            t(language, "Haltestellen bereit", "stops ready")
+                        ),
+                        timetable => timetable["error"]
+                            .as_str()
+                            .unwrap_or(t(language, "wird geladen", "loading"))
+                            .to_owned(),
+                    },
+                ),
             ]
         }
         (None, None) => vec![row(
@@ -2119,6 +2163,27 @@ pub fn debug_sections(app: &App) -> Vec<Element> {
                     language,
                     &state,
                     board.map_or(0, |board| board.departures.len()),
+                ),
+                (
+                    t(language, "Offline-Fahrplan", "Offline timetable").into(),
+                    match (&state.offline, &state.offline_error) {
+                        (Some(offline), error) => format!(
+                            "{} {} · {} {}{}",
+                            offline.schedule.calls(),
+                            t(language, "Fahrten", "trips"),
+                            t(language, "bis", "through"),
+                            offline.schedule.ends.format("%d.%m.%Y"),
+                            error
+                                .as_ref()
+                                .map_or(String::new(), |error| format!(" · {error}"))
+                        ),
+                        (None, Some(error)) => error.clone(),
+                        (None, None) if state.offline_loading => {
+                            t(language, "wird geladen", "loading").into()
+                        }
+                        (None, None) => "–".into(),
+                    },
+                    state.offline.is_none() && state.offline_error.is_some(),
                 ),
                 row(
                     t(language, "Nächste Anfrage", "Next request"),

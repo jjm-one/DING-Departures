@@ -31,6 +31,12 @@ Animations follow the system's reduced-motion preference on first use. The setti
 
 The service worker caches the app shell and assets for offline use. Departure and search requests still go to the server. An open app can continue showing its last received departures when a request fails.
 
+### Offline timetable
+
+Like the panel, the app keeps each saved stop's timetable for the next two weeks. When there is no live board, or departure requests fail and the last board has gone stale, it shows departures from the timetable, marked **Offline · Schedule**, with the time of the last live data. It asks for each stop's timetable about twice a day; the service worker keeps the last one, so it is there after a restart without network or server too.
+
+The relay downloads NVBW's GTFS timetable for DING into `PUBLIC_WEB_DATA/timetable` at start and checks it daily (unchanged files cost a `304`). `/api/v1/timetable?stop=<id>` reads one stop from it, limited to the services running from yesterday for 15 days, and keeps up to 300 stops in memory for six hours. Reading goes through the whole archive, one stop at a time. Without a data directory, or with `PUBLIC_WEB_TIMETABLE=off`, there is no offline timetable.
+
 ## DING relay
 
 | Endpoint                                     | Purpose                         | Cache                                                                                                                               |
@@ -105,6 +111,7 @@ Set `COMPOSE_PROFILES=public` in `.env` and run `docker compose up -d`. Use HTTP
 | `PUBLIC_WEB_SWU_BASE`        | Empty            | Empty uses SWU's public API. `off` turns SWU live times off.                                                        |
 | `PUBLIC_WEB_METRICS_SECONDS` | `900`            | Seconds between usage summaries in the log, from 10 to 86400.                                                       |
 | `PUBLIC_WEB_PROBE_SECONDS`   | `300`            | Seconds between DING and SWU availability checks, from 10 to 3600.                                                  |
+| `PUBLIC_WEB_TIMETABLE`       | NVBW's DING GTFS | Address of the GTFS archive for offline boards, or `off`.                                                           |
 | `PUBLIC_WEB_DATA`            | `/data`          | Directory for the usage logs and client counts. `off`, or a directory that cannot be written, keeps them in memory. |
 
 For a native run outside Compose, set `PUBLIC_WEB_LISTEN` to the listening address and `PUBLIC_WEB_ROOT` to the directory containing the [built app](development.md#build-the-public-app). The defaults are `127.0.0.1:8090` and `/app`.

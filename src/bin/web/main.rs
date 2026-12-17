@@ -97,6 +97,9 @@ struct Web {
     traffic: Mutex<diagnostics::Traffic>,
     /// Status file of the panel service, mounted read-only when it runs.
     panel_status: PathBuf,
+    /// Secret of this run in the diagnostics page's panel form: only that
+    /// page can ask the panel for refreshes.
+    command_token: String,
     started_at: DateTime<Utc>,
     started: Instant,
     last_denial: AtomicU64,
@@ -240,6 +243,15 @@ fn source_note(snapshot: Option<&ding_departures::model::Snapshot>) -> String {
         "<span class=\"source-note\">{}</span>",
         diagnostics::escape(&notes.join(" · "))
     )
+}
+
+/// 128 random bits from the system, as hex.
+fn random_token() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut random| random.read_exact(&mut bytes))
+        .context("reading /dev/urandom")?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn media(content: &'static str, bytes: impl Into<Body>) -> Response {
@@ -520,6 +532,7 @@ async fn main() -> Result<()> {
             .unwrap_or_else(|| storage::DATASET.into()),
         cache: Mutex::default(),
         traffic: Mutex::default(),
+        command_token: random_token()?,
         panel_status: env::var_os("EPD_STATUS")
             .map(PathBuf::from)
             .unwrap_or_else(|| health::PANEL_STATUS.into()),

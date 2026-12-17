@@ -39,7 +39,6 @@ pub mod panel;
 pub mod refresh;
 #[cfg(feature = "render")]
 pub mod render;
-#[cfg(feature = "collector")]
 pub mod timetable;
 #[cfg(feature = "render")]
 pub mod typeset;

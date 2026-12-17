@@ -1,41 +1,65 @@
 // SPDX-FileCopyrightText: 2026 DING Station Display contributors
 // SPDX-License-Identifier: LGPL-3.0-only
 
-//! The offline timetable: NVBW's GTFS feed for Baden-Württemberg, reduced to the configured stops.
+//! The offline timetable: NVBW's GTFS feed for DING, reduced to the stops
+//! asked for. Reading the feed needs the `gtfs` feature; a stop's
+//! [`Schedule`] works everywhere, the browser app included.
 
 use crate::{
     config::Station,
     model::{Departure, Time, Vehicle, sorted_lines},
-    storage,
 };
-use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, NaiveDate, TimeDelta, TimeZone, Utc};
 use chrono_tz::Europe::Berlin;
-use reqwest::{StatusCode, blocking::Client, header};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File},
-    io::{Read, Seek, Write},
-    path::Path,
-    time::Duration,
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "gtfs")]
+use {
+    crate::storage,
+    anyhow::{Context, Result, ensure},
+    serde::de::DeserializeOwned,
+    std::{
+        collections::{HashMap, HashSet},
+        io::{Read, Seek},
+        path::Path,
+        time::Duration,
+    },
+    zip::ZipArchive,
 };
-use zip::ZipArchive;
+#[cfg(feature = "collector")]
+use {
+    reqwest::{StatusCode, blocking::Client, header},
+    std::{
+        fs::{self, File},
+        io::Write,
+    },
+};
 
-const GTFS_URL: &str = "https://www.nvbw.de/fileadmin/user_upload/service/open_data/fahrplandaten_mit_liniennetz/ding.zip";
-const ARCHIVE_LIMIT: u64 = 192 * 1024 * 1024;
+#[cfg(feature = "gtfs")]
+/// NVBW's GTFS timetable for DING.
+pub const GTFS_URL: &str = "https://www.nvbw.de/fileadmin/user_upload/service/open_data/fahrplandaten_mit_liniennetz/ding.zip";
+#[cfg(feature = "gtfs")]
+/// Largest archive accepted.
+pub const ARCHIVE_LIMIT: u64 = 192 * 1024 * 1024;
+#[cfg(feature = "gtfs")]
 const TABLE_LIMIT: u64 = 160 * 1024 * 1024;
+#[cfg(feature = "gtfs")]
 const CACHE_SCHEMA: &str = "ding-station-display.timetable";
+#[cfg(feature = "gtfs")]
 /// How often NVBW is asked for a new timetable. Unchanged files cost only a 304.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+#[cfg(feature = "collector")]
 /// Upper bound for one check, so a stalled check cannot delay the next one.
 /// Generous because the archive is large and a Pi may be on weak Wi-Fi.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+#[cfg(feature = "collector")]
 /// Longest wait between checks, so that clock jumps (NTP sync on a Pi without
 /// RTC) and host suspends are noticed within this time.
 pub const RECHECK_LIMIT: Duration = Duration::from_secs(3600);
+#[cfg(feature = "gtfs")]
 const CACHE_VERSION: u16 = 1;
 
+#[cfg(feature = "gtfs")]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 /// The offline timetable for the configured stops, cached between runs.
 pub struct Cache {
@@ -50,6 +74,7 @@ pub struct Cache {
     pub stations: BTreeMap<String, Schedule>,
 }
 
+#[cfg(feature = "gtfs")]
 impl Default for Cache {
     fn default() -> Self {
         Self {
@@ -64,6 +89,7 @@ impl Default for Cache {
     }
 }
 
+#[cfg(feature = "gtfs")]
 impl Cache {
     /// Reads the cache, or an empty one if it is missing or unusable.
     pub fn load(path: &Path) -> Self {
@@ -118,6 +144,7 @@ struct Calendar {
     days: [bool; 7],
 }
 
+#[cfg(feature = "gtfs")]
 #[derive(Deserialize)]
 struct StopRow {
     stop_id: String,
@@ -127,6 +154,7 @@ struct StopRow {
     #[serde(default)]
     platform_code: String,
 }
+#[cfg(feature = "gtfs")]
 #[derive(Deserialize)]
 struct RouteRow {
     route_id: String,
@@ -136,6 +164,7 @@ struct RouteRow {
     route_long_name: String,
     route_type: u16,
 }
+#[cfg(feature = "gtfs")]
 #[derive(Deserialize)]
 struct TripRow {
     trip_id: String,
@@ -144,6 +173,7 @@ struct TripRow {
     #[serde(default)]
     trip_headsign: String,
 }
+#[cfg(feature = "gtfs")]
 #[derive(Deserialize)]
 struct TimeRow {
     trip_id: String,
@@ -154,6 +184,7 @@ struct TimeRow {
     #[serde(default)]
     stop_headsign: String,
 }
+#[cfg(feature = "gtfs")]
 #[derive(Deserialize)]
 struct CalendarRow {
     service_id: String,
@@ -167,6 +198,7 @@ struct CalendarRow {
     saturday: u8,
     sunday: u8,
 }
+#[cfg(feature = "gtfs")]
 #[derive(Deserialize)]
 struct ExceptionRow {
     service_id: String,
@@ -174,6 +206,7 @@ struct ExceptionRow {
     exception_type: u8,
 }
 
+#[cfg(feature = "gtfs")]
 fn read_table<T: DeserializeOwned>(
     archive: &mut ZipArchive<impl Read + Seek>,
     name: &str,
@@ -197,10 +230,12 @@ fn read_table<T: DeserializeOwned>(
     Ok(())
 }
 
+#[cfg(feature = "gtfs")]
 fn date(value: &str) -> Result<NaiveDate> {
     Ok(NaiveDate::parse_from_str(value, "%Y%m%d")?)
 }
 
+#[cfg(feature = "gtfs")]
 fn parse_seconds(value: &str) -> Option<u32> {
     let mut parts = value.split(':').map(str::parse::<u32>);
     let (h, m, s) = (
@@ -211,7 +246,9 @@ fn parse_seconds(value: &str) -> Option<u32> {
     (h < 96 && m < 60 && s < 60 && parts.next().is_none()).then(|| h * 3600 + m * 60 + s)
 }
 
-fn load_archive(input: impl Read + Seek, ids: &[String]) -> Result<BTreeMap<String, Schedule>> {
+#[cfg(feature = "gtfs")]
+/// Reads the timetables of the stops `ids` from a GTFS archive.
+pub fn load_archive(input: impl Read + Seek, ids: &[String]) -> Result<BTreeMap<String, Schedule>> {
     let mut archive = ZipArchive::new(input)?;
     let wanted: HashSet<_> = ids.iter().map(String::as_str).collect();
     let mut platforms = HashMap::new();
@@ -387,12 +424,14 @@ fn load_archive(input: impl Read + Seek, ids: &[String]) -> Result<BTreeMap<Stri
     Ok(result)
 }
 
+#[cfg(feature = "collector")]
 /// Wait after the n-th consecutive failed check: 5, 10, 20, 40 minutes, then hourly.
 /// Short at first because the first check often runs before the Pi's network is up.
 pub fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs((300u64 << failures.saturating_sub(1).min(4)).min(3600))
 }
 
+#[cfg(feature = "collector")]
 /// Checks for a new timetable and returns the updated cache.
 pub fn refresh(client: &Client, path: &Path, cached: &Cache, ids: &[String]) -> Result<Cache> {
     let mut request = client.get(GTFS_URL).timeout(DOWNLOAD_TIMEOUT);
@@ -450,6 +489,75 @@ pub fn refresh(client: &Client, path: &Path, cached: &Cache, ids: &[String]) -> 
 }
 
 impl Schedule {
+    /// The schedule for the days `from` to `to` only: services running on
+    /// none of them are left out, so it stays small enough to send to and
+    /// keep in a browser.
+    pub fn window(&self, from: NaiveDate, to: NaiveDate) -> Self {
+        let runs = |service: &str, day: NaiveDate| {
+            self.exceptions
+                .get(&day)
+                .and_then(|rules| rules.get(service))
+                .copied()
+                .unwrap_or_else(|| {
+                    self.calendar.get(service).is_some_and(|rule| {
+                        rule.start <= day
+                            && day <= rule.end
+                            && rule.days[day.weekday().num_days_from_monday() as usize]
+                    })
+                })
+        };
+        let services: BTreeSet<&str> = self
+            .calls
+            .iter()
+            .map(|call| call.service.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|service| {
+                from.iter_days()
+                    .take_while(|day| *day <= to)
+                    .any(|day| runs(service, day))
+            })
+            .collect();
+        Self {
+            name: self.name.clone(),
+            ends: self.ends.min(to),
+            calls: self
+                .calls
+                .iter()
+                .filter(|call| services.contains(call.service.as_str()))
+                .cloned()
+                .collect(),
+            calendar: self
+                .calendar
+                .iter()
+                .filter(|(service, _)| services.contains(service.as_str()))
+                .map(|(service, rule)| (service.clone(), rule.clone()))
+                .collect(),
+            exceptions: self
+                .exceptions
+                .range(from..=to)
+                .filter_map(|(day, rules)| {
+                    let rules: BTreeMap<String, bool> = rules
+                        .iter()
+                        .filter(|(service, _)| services.contains(service.as_str()))
+                        .map(|(service, runs)| (service.clone(), *runs))
+                        .collect();
+                    (!rules.is_empty()).then_some((*day, rules))
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether the schedule still covers the local day of `now`.
+    pub fn covers(&self, now: Time) -> bool {
+        self.ends >= now.with_timezone(&Berlin).date_naive()
+    }
+
+    /// Departures in the schedule.
+    pub fn calls(&self) -> usize {
+        self.calls.len()
+    }
+
     /// Lines and upcoming departures at `station` from `now`.
     pub fn upcoming(&self, station: &Station, now: Time) -> (Vec<String>, Vec<Departure>) {
         let matching: Vec<_> = self
@@ -508,7 +616,7 @@ impl Schedule {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "collector"))]
 mod tests {
     use super::*;
     #[test]
@@ -709,6 +817,42 @@ mod tests {
                  wd,20270105,1\n",
             ),
         ])
+    }
+
+    #[test]
+    fn a_window_keeps_only_services_running_in_it() {
+        let ids = ["de:08421:1350".to_owned()];
+        let tor = load_archive(sample_feed(), &ids)
+            .unwrap()
+            .remove(&ids[0])
+            .unwrap();
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        // Weekdays in December: the service runs, without the exception in
+        // January, which lies outside.
+        let week = tor.window(day(14), day(20));
+        assert_eq!((week.calls(), week.ends), (2, day(20)));
+        assert!(week.exceptions.is_empty());
+        assert!(week.calendar.contains_key("wd"));
+        // Christmas Eve and the weekend after: not running at all.
+        let holiday = tor.window(day(24), day(24));
+        assert_eq!(holiday.calls(), 0);
+        assert!(holiday.calendar.is_empty());
+        // The same departures as the whole schedule within the window.
+        let config = crate::config::Settings::parse(
+            br#"{"schema":"ding-departures.stations","version":1,"stations":[{"id":"de:08421:1350"}]}"#,
+        )
+        .unwrap();
+        let now = "2026-12-15T06:00:00Z".parse().unwrap();
+        let rows = |schedule: &Schedule| {
+            schedule
+                .upcoming(&config.stations[0], now)
+                .1
+                .iter()
+                .map(|row| row.planned_at)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&tor)[..4], rows(&week)[..4]);
+        assert!(week.covers(now) && !week.covers("2026-12-21T06:00:00Z".parse().unwrap()));
     }
 
     #[test]

@@ -376,14 +376,16 @@ fn refresh_board() {
         let motion = app.motion();
         let language = app.settings.language;
         let now = Utc::now();
+        let (walk_lead, run) = (app.settings.walk_lead(), app.settings.run());
         let Some(view) = app.board.as_mut() else {
             return false;
         };
         let snapshot = app
-            .stops
-            .get(&view.stop)
-            .and_then(|state| state.board.as_ref())
-            .map(|board| data::snapshot(board, language, now));
+            .settings
+            .stop(&view.stop)
+            .zip(app.stops.get(&view.stop))
+            .and_then(|(stop, state)| state.shown(stop, walk_lead, run, now))
+            .map(|board| data::snapshot(&board, language, now));
         view.update(
             snapshot.as_ref(),
             language,
@@ -472,6 +474,22 @@ fn tick() {
     .unwrap_or_default();
     for id in due {
         fetch_departures(id);
+    }
+    // Each saved stop's timetable, one at a time, for boards offline.
+    let offline = with(|app| {
+        let clock = now_ms();
+        if app.stops.values().any(|state| state.offline_loading) {
+            return None;
+        }
+        app.settings
+            .stops
+            .iter()
+            .map(|stop| stop.id.clone())
+            .find(|id| app.stops.entry(id.clone()).or_default().offline_due(clock))
+    })
+    .flatten();
+    if let Some(id) = offline {
+        fetch_timetable(id);
     }
     // Notice pages turn every ten seconds unless paused.
     let turn = with(|app| {
@@ -658,6 +676,44 @@ fn fetch_departures(id: String) {
             app.last_page_ms = 0.0;
         });
         render_service_options(&id);
+        refresh_board();
+        update();
+    });
+}
+
+/// Asks for a stop's timetable. The service worker keeps the last answer,
+/// so it is there after a restart without network too.
+fn fetch_timetable(id: String) {
+    with(|app| {
+        let state = app.stops.entry(id.clone()).or_default();
+        state.offline_loading = true;
+        state.offline_asked_ms = Some(now_ms());
+    });
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = api::get(&format!(
+            "{}/timetable?stop={}",
+            ding_departures::API_V1,
+            api::encode(&id)
+        ))
+        .await;
+        with(|app| {
+            let Some(state) = app.stops.get_mut(&id) else {
+                return;
+            };
+            state.offline_loading = false;
+            match result
+                .map_err(|failure| failure.message)
+                .and_then(|answer| {
+                    data::Offline::parse(&answer.json).map_err(|error| error.to_string())
+                }) {
+                Ok(offline) => {
+                    state.offline = Some(offline);
+                    state.offline_error = None;
+                }
+                Err(error) => state.offline_error = Some(error),
+            }
+            app.last_page_ms = 0.0;
+        });
         refresh_board();
         update();
     });
