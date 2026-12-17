@@ -114,6 +114,62 @@ pub fn panel_status(web: &Web) -> Option<PanelStatus> {
     PanelStatus::load(&web.panel_status).ok()
 }
 
+/// `POST /panel/command`: leaves a refresh request for the panel service
+/// next to its status file, then returns to the diagnostics. Only forms of
+/// this site may ask: another site in the browser may not.
+pub async fn command(
+    State(web): State<Arc<Web>>,
+    headers: axum::http::HeaderMap,
+    body: String,
+) -> Response {
+    use axum::{http::StatusCode, response::IntoResponse};
+    let header = |name| {
+        headers
+            .get(name)
+            .and_then(|value: &axum::http::HeaderValue| value.to_str().ok())
+            .unwrap_or("")
+    };
+    let host = header("host");
+    let origin = header("origin");
+    let same_site = match header("sec-fetch-site") {
+        "" => origin
+            .split_once("://")
+            .is_some_and(|(_, rest)| rest == host),
+        site => site == "same-origin",
+    };
+    if !same_site {
+        return (StatusCode::FORBIDDEN, "Requests only from this page").into_response();
+    }
+    let Some(action) = body
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("action="))
+        .and_then(health::PanelAction::parse)
+    else {
+        return (StatusCode::BAD_REQUEST, "Unknown action").into_response();
+    };
+    if panel_status(&web).is_none() {
+        return (StatusCode::CONFLICT, "The panel service is not running").into_response();
+    }
+    let path = web.panel_status.with_file_name(health::PANEL_COMMAND);
+    let command = health::PanelCommand {
+        action,
+        requested_at: Utc::now(),
+    };
+    if let Err(error) = ding_departures::storage::write_json(&path, &command) {
+        eprintln!("Panel request {}: {error:#}", path.display());
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Cannot leave the request for the panel: is its volume writable?",
+        )
+            .into_response();
+    }
+    (
+        StatusCode::SEE_OTHER,
+        [(axum::http::header::LOCATION, "/debug#panel")],
+    )
+        .into_response()
+}
+
 pub fn report(web: &Web, memory: &Memory) -> serde_json::Value {
     let now = Utc::now();
     let marker = fs::metadata(NTP_MARKER)
@@ -187,6 +243,21 @@ pub struct Words {
 impl Words {
     pub fn t<'a>(&self, de: &'a str, en: &'a str) -> &'a str {
         self.lang.pick(de, en)
+    }
+
+    /// A panel refresh or request kind for people.
+    pub fn refresh_kind(&self, kind: &str) -> String {
+        let t = |de, en| self.t(de, en).to_owned();
+        match kind {
+            "full" => t("voll", "full"),
+            "fast" => t("schnell voll", "fast full"),
+            "partial" => t("teilweise", "partial"),
+            "partial-test" => t("Test Teilaktualisierung", "partial refresh test"),
+            "next" => t("nächste Haltestelle", "next stop"),
+            "full-requested" => t("volle angefordert", "full requested"),
+            "fast-requested" => t("schnelle angefordert", "fast requested"),
+            other => other.to_owned(),
+        }
     }
 
     /// A decimal number with the language's decimal separator.
@@ -398,6 +469,112 @@ fn source_rows(words: &Words, sources: &ding_departures::monitor::Sources) -> Ve
 
 fn text(key: &str, value: impl Into<String>) -> Row {
     Row::Text(key.into(), value.into())
+}
+
+/// Buttons that ask the panel service for a refresh. Full refreshes wait
+/// for the panel's rest between them; the partial test inverts a window
+/// and restores it.
+fn panel_controls(html: &mut String, words: &Words, status: &PanelStatus) {
+    let t = |de, en| words.t(de, en);
+    let mut buttons = vec![
+        (
+            "full",
+            t("Volle Aktualisierung", "Full refresh"),
+            t(
+                "Gründlich, gegen Geisterbilder; wartet die Ruhezeit ab",
+                "Thorough, clears ghosting; waits for the panel's rest",
+            ),
+        ),
+        (
+            "fast",
+            t("Schnelle volle Aktualisierung", "Fast full refresh"),
+            t("Wartet die Ruhezeit ab", "Waits for the panel's rest"),
+        ),
+    ];
+    if status.supports_partial {
+        buttons.push((
+            "partial-test",
+            t("Teilaktualisierung testen", "Test partial refresh"),
+            t(
+                "Kehrt ein Feld 3 s lang um und stellt es wieder her",
+                "Inverts a window for 3 s and restores it",
+            ),
+        ));
+    }
+    buttons.push((
+        "next",
+        t("Nächste Haltestelle", "Next stop"),
+        t("Wie der Knopf", "Like the button"),
+    ));
+    html.push_str(&format!(
+        "<section class=\"diagnostic-card\" id=\"panel\"><h2>{}</h2><form class=\"panel-controls\" method=\"post\" action=\"/panel/command\">",
+        escape(t("E-Paper steuern", "Control the e-paper"))
+    ));
+    for (action, label, hint) in buttons {
+        html.push_str(&format!(
+            "<button type=\"submit\" name=\"action\" value=\"{action}\" title=\"{}\">{}</button>",
+            escape(hint),
+            escape(label)
+        ));
+    }
+    html.push_str(&format!(
+        "</form><p class=\"panel-hint\">{}</p></section>",
+        escape(t(
+            "Die Anzeige holt Anfragen innerhalb einer Sekunde ab. Das Ergebnis erscheint unten.",
+            "The panel picks requests up within a second. The result appears below.",
+        ))
+    ));
+}
+
+/// The panel's last refreshes and requests.
+fn panel_events(html: &mut String, words: &Words, status: &PanelStatus) {
+    let t = |de, en| words.t(de, en);
+    if status.events.is_empty() {
+        return;
+    }
+    html.push_str(&format!(
+        "<section class=\"diagnostic-card\"><h2>{}</h2><table class=\"panel-events\"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>BUSY</th><th>{}</th><th>{}</th></tr></thead><tbody>",
+        escape(t("Letzte Vorgänge der Anzeige", "Recent panel activity")),
+        escape(t("Zeit", "Time")),
+        escape(t("Art", "Kind")),
+        escape(t("Dauer", "Took")),
+        escape(t("Fenster", "Windows")),
+        escape(t("Hinweis", "Note")),
+    ));
+    for event in &status.events {
+        let mut kind = words.refresh_kind(&event.kind);
+        if event.manual {
+            kind.push_str(t(" (manuell)", " (manual)"));
+        }
+        let windows = match (event.windows, event.pixels) {
+            (Some(windows), Some(pixels)) => format!("{windows} · {pixels} px"),
+            (Some(windows), None) => windows.to_string(),
+            _ => "—".into(),
+        };
+        // A refresh whose controller never reported BUSY did not happen.
+        let note = match (&event.error, event.busy_ms) {
+            (Some(error), _) => error.clone(),
+            (None, Some(busy)) if busy < 50 && event.ms.is_some() => t(
+                "Controller meldete kaum BUSY: Aktualisierung vermutlich ohne Wirkung",
+                "Controller hardly reported BUSY: the refresh probably had no effect",
+            )
+            .to_owned(),
+            _ => event.station.clone().unwrap_or_default(),
+        };
+        html.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            escape(&words.when(event.at)),
+            escape(&kind),
+            event.ms.map_or("—".into(), |ms| format!(
+                "{} s",
+                words.number(ms as f64 / 1000.0, 1)
+            )),
+            event.busy_ms.map_or("—".into(), |ms| format!("{ms} ms")),
+            escape(&windows),
+            escape(&note),
+        ));
+    }
+    html.push_str("</tbody></table></section>");
 }
 
 fn section(html: &mut String, words: &Words, title: &str, rows: &[Row]) {
@@ -642,8 +819,77 @@ pub async fn page(State(web): State<Arc<Web>>) -> Response {
                     t("Letzter Fehler", "Last error"),
                     status.last_error.clone().unwrap_or_else(|| "—".into()),
                 ),
+                text(
+                    t("Letzte Art · BUSY-Zeit", "Last kind · BUSY time"),
+                    format!(
+                        "{} · {}",
+                        status
+                            .last_kind
+                            .as_deref()
+                            .map_or("—".into(), |kind| words.refresh_kind(kind)),
+                        status
+                            .last_busy_ms
+                            .map_or("—".into(), |ms| format!("{ms} ms"))
+                    ),
+                ),
+                text(
+                    t(
+                        "Voll (davon schnell) / teilweise",
+                        "Full (of these fast) / partial",
+                    ),
+                    format!(
+                        "{} ({}) / {}",
+                        status.full_refreshes, status.fast_refreshes, status.partial_refreshes
+                    ),
+                ),
+                text(
+                    t("Letzte volle Aktualisierung", "Last full refresh"),
+                    words.when(status.last_full_at),
+                ),
+                text(
+                    t("Letzte Teilaktualisierung", "Last partial refresh"),
+                    words.when(status.last_partial_at),
+                ),
+                text(
+                    t(
+                        "Teilaktualisierungen seit voller",
+                        "Partial refreshes since full",
+                    ),
+                    status.partials_since_full.to_string(),
+                ),
+                text(
+                    t("Nächste Prüfung", "Next check"),
+                    words.when(status.next_refresh_at),
+                ),
+                text(
+                    t("Teilaktualisierung möglich", "Partial refresh supported"),
+                    t(
+                        if status.supports_partial {
+                            "ja"
+                        } else {
+                            "nein"
+                        },
+                        if status.supports_partial { "yes" } else { "no" },
+                    ),
+                ),
+                text(
+                    t("Anschlüsse", "Wiring"),
+                    status.wiring.clone().unwrap_or_else(|| "—".into()),
+                ),
+                text(
+                    t("Wartende Anfrage", "Waiting request"),
+                    status.pending.map_or("—".into(), |command| {
+                        format!(
+                            "{} · {}",
+                            words.refresh_kind(command.action.name()),
+                            words.when(Some(command.requested_at))
+                        )
+                    }),
+                ),
             ],
         );
+        panel_controls(&mut html, &words, status);
+        panel_events(&mut html, &words, status);
     }
 
     let data = web.path.parent().unwrap_or(Path::new("/"));

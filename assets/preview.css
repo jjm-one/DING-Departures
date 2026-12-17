@@ -402,3 +402,42 @@ td {
   vertical-align: middle;
   object-fit: contain;
 }
+
+/* Diagnostics: buttons for the e-paper and its recent activity. */
+.panel-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 16px 0;
+}
+.panel-controls button {
+  min-height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--paper);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.panel-controls button:hover {
+  border-color: var(--ink);
+}
+.panel-controls button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.panel-hint {
+  margin: 0;
+  padding: 10px 16px 14px;
+  color: var(--quiet);
+  font-size: 0.8125rem;
+}
+.panel-events th {
+  width: auto;
+}
+.panel-events td {
+  font-weight: 400;
+}

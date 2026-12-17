@@ -10,7 +10,7 @@ pub mod state;
 pub mod timing;
 pub mod windows;
 
-pub use plan::{RedChange, Situation, Step, plan, red_differs};
+pub use plan::{MAX_WINDOWS, RedChange, Situation, Step, plan, red_differs};
 pub use state::{Decision, Planner, Setup};
 pub use windows::windows;
 

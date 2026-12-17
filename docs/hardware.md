@@ -53,6 +53,12 @@ Partial refresh changes black and white pixels in small windows clear of red. Re
 | Cleanup                    | Plan cleanup after ten partial refreshes or an hour and combine it with a scheduled full refresh when possible.                               |
 | Notices                    | Change pages during full refreshes. The planner considers a page change after three minutes and allows a dedicated refresh after six minutes. |
 
+### Check and trigger refreshes
+
+The local diagnostics page (`/debug`) shows the panel's refresh counts, the last full and partial refresh, the wiring, and its last 20 refreshes with their duration and the time the controller reported BUSY. A refresh with almost no BUSY time did not change the panel; the page flags it.
+
+The buttons under **Control the e-paper** ask the panel service for a thorough or fast full refresh, a partial refresh test, or the next stop. Full refreshes wait for the panel's rest of 180 seconds. The partial test inverts a black-and-white window for three seconds and restores it, so both directions of partial refresh show. Only forms of the page itself may send requests; the local board needs write access to the `panel-state` volume for them.
+
 ## Synchronize the clock
 
 Enable the host's `systemd-timesyncd` service and use the time synchronization overlay on installations that rely on its sync marker.

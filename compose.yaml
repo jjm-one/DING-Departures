@@ -42,8 +42,9 @@ services:
       WEB_PREVIEW: ${WEB_PREVIEW:-panel}
     volumes:
       - board-data:/data:ro
-      # Read-only: the diagnostics show the panel service's status file.
-      - panel-state:/panel:ro
+      # The diagnostics show the panel service's status file and leave
+      # manual refresh requests next to it.
+      - panel-state:/panel
 
   public-web:
     <<: *hardening
@@ -82,6 +83,8 @@ services:
       EPD_BUSY_GPIO: ${EPD_BUSY_GPIO:-24}
       EPD_POWER_GPIO: ${EPD_POWER_GPIO:-18}
       EPD_BUTTON_GPIO: ${EPD_BUTTON_GPIO:-none}
+    # The GPIO chip keeps a gpiochipN name inside the container: the GPIO
+    # library only accepts chips by that name.
     devices:
       - "${EPD_SPI_DEVICE:-/dev/spidev0.0}:/dev/epd-spi:rw"
       - "${EPD_GPIO_DEVICE:-/dev/gpiochip0}:/dev/gpiochip0:rw"

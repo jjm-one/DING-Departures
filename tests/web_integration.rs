@@ -432,6 +432,62 @@ fn diagnostics_show_the_panel_service_once_it_reports() {
 }
 
 #[test]
+fn diagnostics_buttons_leave_requests_for_the_panel() {
+    let server = Server::start();
+    let post = |headers: &str, body: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+        write!(
+            stream,
+            "POST /panel/command HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n{headers}\r\n{body}",
+            server.port,
+            body.len()
+        )
+        .unwrap();
+        let mut result = String::new();
+        stream.read_to_string(&mut result).unwrap();
+        result
+    };
+    let same = "Sec-Fetch-Site: same-origin\r\n";
+    // Without the panel service there is nobody to ask.
+    assert!(post(same, "action=full").starts_with("HTTP/1.1 409"));
+    let now = chrono::Utc::now();
+    let status = serde_json::json!({
+        "schema": "ding-station-display.panel", "version": 1,
+        "started_at": now, "heartbeat_at": now, "mode": "partial",
+        "panel": "waveshare-7.5-b-v2", "palette": "tricolor", "interval_seconds": 60,
+        "full_refreshes": 1, "partial_refreshes": 3, "unchanged": 0,
+        "last_refresh_at": now, "last_refresh_ms": 1_600, "last_station": "Ulm Ehinger Tor",
+        "last_error": null, "supports_partial": true, "last_busy_ms": 3,
+        "events": [{"at": now, "kind": "partial", "ms": 1_600, "busy_ms": 3, "windows": 2,
+            "pixels": 9_600, "manual": false, "station": "Ulm Ehinger Tor", "error": null}]
+    });
+    fs::write(server.directory.join("status.json"), status.to_string()).unwrap();
+    let command = server.directory.join("command.json");
+    // Another site may not ask; nor may an unknown action.
+    assert!(post("Sec-Fetch-Site: cross-site\r\n", "action=full").starts_with("HTTP/1.1 403"));
+    assert!(post("Origin: http://evil.example\r\n", "action=full").starts_with("HTTP/1.1 403"));
+    assert!(post(same, "action=explode").starts_with("HTTP/1.1 400"));
+    assert!(!command.exists());
+    let answer = post(same, "action=partial-test");
+    assert!(answer.starts_with("HTTP/1.1 303"), "{answer}");
+    let request: serde_json::Value = serde_json::from_slice(&fs::read(&command).unwrap()).unwrap();
+    assert_eq!(request["action"], "partial-test");
+    let origin = format!("Origin: http://127.0.0.1:{}\r\n", server.port);
+    assert!(post(&origin, "action=fast").starts_with("HTTP/1.1 303"));
+    // The page offers the buttons and flags a refresh without BUSY.
+    let (_, page) = server.get("/debug", None, "");
+    let page = String::from_utf8(page).unwrap();
+    for expected in [
+        "action=\"/panel/command\"",
+        "value=\"partial-test\"",
+        "Recent panel activity",
+        "probably had no effect",
+    ] {
+        assert!(page.contains(expected), "missing {expected:?}");
+    }
+}
+
+#[test]
 fn panel_simulation_plays_the_planned_refreshes() {
     let server = Server::start();
     let (headers, page) = server.get("/panel", None, "");

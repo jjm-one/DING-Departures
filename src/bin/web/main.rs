@@ -161,7 +161,7 @@ async fn access(State(web): State<Arc<Web>>, request: Request, next: Next) -> Re
     for (name, value) in [
         (
             "content-security-policy",
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         ),
         ("referrer-policy", "no-referrer"),
         ("x-content-type-options", "nosniff"),
@@ -558,6 +558,7 @@ async fn main() -> Result<()> {
             }),
         )
         .route("/debug", get(diagnostics::page))
+        .route("/panel/command", axum::routing::post(diagnostics::command))
         .route("/debug.json", get(diagnostics::json))
         .route(
             "/icons/icon.svg",

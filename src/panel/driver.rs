@@ -228,11 +228,24 @@ pub struct Partial<'a> {
 pub struct Driver<I> {
     io: I,
     model: Model,
+    /// Time the controller reported BUSY after refresh commands in the
+    /// last [`Driver::draw`].
+    busy: Duration,
 }
 impl<I: Interface> Driver<I> {
     /// A driver for `model` over `io`.
     pub fn new(io: I, model: Model) -> Self {
-        Self { io, model }
+        Self {
+            io,
+            model,
+            busy: Duration::ZERO,
+        }
+    }
+
+    /// How long the controller was BUSY refreshing during the last draw, in
+    /// milliseconds: a refresh that takes (almost) none did not happen.
+    pub fn busy_ms(&self) -> u64 {
+        self.busy.as_millis() as u64
     }
 
     fn command(&mut self, command: u8, data: &[u8]) -> Result<()> {
@@ -243,16 +256,19 @@ impl<I: Interface> Driver<I> {
         Ok(())
     }
 
-    fn wait(&mut self) -> Result<()> {
+    /// Waits for BUSY to end; returns how long it took.
+    fn wait(&mut self) -> Result<Duration> {
         // A cold three-colour panel can take well over its typical 31 s.
-        let until = Instant::now() + Duration::from_secs(120);
+        let started = Instant::now();
+        let until = started + Duration::from_secs(120);
         loop {
             if self.model.polls_status() {
                 self.command(0x71, &[])?;
             }
             if self.io.ready()? {
+                let busy = started.elapsed();
                 self.io.delay(200);
-                return Ok(());
+                return Ok(busy);
             }
             if Instant::now() >= until {
                 bail!("e-paper BUSY timeout; check the panel, BUSY pin and wiring");
@@ -275,13 +291,15 @@ impl<I: Interface> Driver<I> {
     fn power_on(&mut self) -> Result<()> {
         self.command(0x04, &[])?;
         self.io.delay(100);
-        self.wait()
+        self.wait().map(drop)
     }
 
     fn update(&mut self) -> Result<()> {
         self.command(0x12, &[])?;
         self.io.delay(100);
-        self.wait()
+        let busy = self.wait()?;
+        self.busy += busy;
+        Ok(())
     }
 
     fn sleep(&mut self) -> Result<()> {
@@ -408,22 +426,6 @@ impl<I: Interface> Driver<I> {
         self.update()
     }
 
-    fn partial_color_v2(&mut self, pixels: &[u8], regions: &[Region]) -> Result<()> {
-        self.command(0x00, &[0x1f])?;
-        self.power_on()?;
-        self.command(0xe0, &[0x02])?;
-        self.command(0xe5, &[0x6e])?;
-        self.command(0x50, &[0xa9, 0x07])?;
-        for &region in regions {
-            self.window(region)?;
-            self.command(0x10, &vec![0xff; region.len()])?;
-            let black = plane(pixels, LARGE.width, region, |p| p == BLACK, false);
-            self.command(0x13, &black)?;
-            self.update()?;
-        }
-        Ok(())
-    }
-
     fn full_mono_v2(&mut self, pixels: &[u8]) -> Result<()> {
         let entire = Region::entire(LARGE);
         self.command(0x06, &[0x17, 0x17, 0x28, 0x17])?;
@@ -464,9 +466,13 @@ impl<I: Interface> Driver<I> {
         self.update()
     }
 
-    /// Partial windows with the previous image as the controller's old data,
-    /// since its own copy does not survive deep sleep.
-    fn partial_mono_v2(&mut self, pixels: &[u8], partial: Partial) -> Result<()> {
+    /// Partial windows (Waveshare `init_part` and `Display_Partial`, the
+    /// same on both V2 controllers). Partial data is 1 for white, unlike
+    /// the full refresh's black plane. The controller's copy of the old
+    /// image does not survive deep sleep, so the previous image goes to
+    /// 0x10 for every window: pixels turning white are driven too, not only
+    /// those turning black.
+    fn partial_v2(&mut self, pixels: &[u8], partial: Partial) -> Result<()> {
         self.command(0x00, &[0x1f])?;
         self.power_on()?;
         self.command(0xe0, &[0x02])?;
@@ -481,6 +487,8 @@ impl<I: Interface> Driver<I> {
             )?;
             self.command(0x13, &plane(pixels, LARGE.width, region, black, true))?;
             self.update()?;
+            // Partial mode off, as Waveshare's (B) V2 driver ends a window.
+            self.command(0x92, &[])?;
         }
         Ok(())
     }
@@ -513,6 +521,7 @@ impl<I: Interface> Driver<I> {
                 "partial refresh windows must be black and white"
             );
         }
+        self.busy = Duration::ZERO;
         let grey = self.model == Model::MonoV2 && pixels.contains(&ACCENT);
         let outcome = self
             .reset()
@@ -521,13 +530,12 @@ impl<I: Interface> Driver<I> {
                 (Model::MonoV1, _) => self.full_mono_v1(pixels),
                 (Model::ColorV2, Refresh::Full) => self.full_color_v2(pixels),
                 (Model::ColorV2, Refresh::Fast) => self.fast_color_v2(pixels),
-                (Model::ColorV2, Refresh::Partial(partial)) => {
-                    self.partial_color_v2(pixels, partial.regions)
+                (Model::ColorV2 | Model::MonoV2, Refresh::Partial(partial)) => {
+                    self.partial_v2(pixels, partial)
                 }
                 (Model::MonoV2, Refresh::Full | Refresh::Fast) if grey => self.full_gray_v2(pixels),
                 (Model::MonoV2, Refresh::Full) => self.full_mono_v2(pixels),
                 (Model::MonoV2, Refresh::Fast) => self.fast_mono_v2(pixels),
-                (Model::MonoV2, Refresh::Partial(partial)) => self.partial_mono_v2(pixels, partial),
             })
             .and_then(|_| self.sleep());
         if outcome.is_err() {
@@ -735,11 +743,25 @@ mod tests {
             assert_eq!(io.after(0x13).len(), 4);
             assert!(!io.sent(0x61), "{model:?} keeps its resolution");
         }
-        // The black-and-white V2 gets the old image and inverted data.
+        // Both V2 panels get the old image and the new one, 1 for white:
+        // the pixel at x = 9 turns black.
+        for model in [Model::ColorV2, Model::MonoV2] {
+            let mut driver = Driver::new(Recording::default(), model);
+            driver.draw(&new, Refresh::Partial(partial)).unwrap();
+            assert_eq!(driver.io.after(0x10), &[0xff, 0xff, 0xff, 0xff]);
+            assert_eq!(driver.io.after(0x13)[0], 0b1011_1111, "{model:?}");
+            assert!(driver.io.sent(0x92));
+            // Back to white: the old image says the pixel was black.
+            let mut back = Driver::new(Recording::default(), model);
+            let undo = Partial {
+                regions: &regions,
+                before: &new,
+            };
+            back.draw(&old, Refresh::Partial(undo)).unwrap();
+            assert_eq!(back.io.after(0x10)[0], 0b1011_1111, "{model:?}");
+            assert_eq!(back.io.after(0x13)[0], 0xff, "{model:?}");
+        }
         let mut driver = Driver::new(Recording::default(), Model::MonoV2);
-        driver.draw(&new, Refresh::Partial(partial)).unwrap();
-        assert_eq!(driver.io.after(0x10), &[0xff, 0xff, 0xff, 0xff]);
-        assert_eq!(driver.io.after(0x13)[0], 0b1011_1111);
 
         // Red outside the windows stays; red inside one is refused.
         new[0] = ACCENT;

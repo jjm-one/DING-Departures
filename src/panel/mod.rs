@@ -141,3 +141,10 @@ pub struct Region {
     /// Row after the last.
     pub bottom: usize,
 }
+
+impl Region {
+    /// Pixels in the window.
+    pub fn pixels(self) -> usize {
+        (self.right - self.left) * (self.bottom - self.top)
+    }
+}

@@ -39,7 +39,7 @@ Set `DING_IMAGE_TAG=sha-<commit>` in `.env` to run a specific revision. Authenti
 
 The collector shares the dataset and cached GTFS timetable through the `board-data` volume. It adjusts the polling interval to the departure horizon, applies upstream backoff, and checks for timetable updates daily. If DING is unreachable, the local board and panel use the cached timetable when it is available.
 
-The `panel-state` volume stores the panel heartbeat and refresh metadata. The e-paper service uses its own device mappings and has no network connection.
+The `panel-state` volume stores the panel heartbeat and refresh metadata, and the requests from the diagnostics page's panel buttons. The e-paper service uses its own device mappings and has no network connection.
 
 Docker invokes `/service --health` in each container. The collector checks dataset freshness, the panel checks its heartbeat, and the web services check their HTTP endpoints. A service can report degraded data while still passing its container health check.
 

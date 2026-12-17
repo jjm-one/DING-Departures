@@ -84,6 +84,8 @@ pub struct Planner {
     chosen: bool,
     /// A button asked for the next stop.
     pressed: bool,
+    /// A full refresh was asked for by hand.
+    forced: bool,
 }
 
 /// The next refresh: how, of what, and which stop and page it shows.
@@ -199,7 +201,9 @@ impl Planner {
             turn(&mut view, &mut page);
             target = draw(view, page, now);
         }
-        if self.shown.as_deref() == Some(target.as_slice()) && !switch_now {
+        // A full refresh asked for by hand, once the panel has rested.
+        let forced = self.forced && full_allowed && self.shown.is_some();
+        if self.shown.as_deref() == Some(target.as_slice()) && !switch_now && !forced {
             return Decision {
                 step: Step::Wait,
                 target: Vec::new(),
@@ -251,7 +255,7 @@ impl Planner {
         self.data_red = since(data_urgent, self.data_red);
         self.red_added = since(adds, self.red_added);
         self.red_left = since(removes, self.red_left);
-        let step = if rotate {
+        let step = if rotate || forced {
             Step::Full
         } else {
             plan(self.shown.as_deref(), &target, situation)
@@ -325,6 +329,7 @@ impl Planner {
                     self.last_clean = Some(started);
                 }
                 self.partials = 0;
+                self.forced = false;
                 self.dropped.extend(decision.drop);
                 self.basis = Some((decision.data, decision.target.clone()));
                 self.data_red = None;
@@ -389,6 +394,28 @@ impl Planner {
     /// with a full refresh.
     pub fn press(&mut self) {
         self.pressed = true;
+    }
+
+    /// Asks for a full refresh of the current board, made as soon as the
+    /// panel has rested since the last one.
+    pub fn force_full(&mut self) {
+        self.forced = true;
+    }
+
+    /// Whether a full refresh asked for by hand is waiting.
+    pub fn forced(&self) -> bool {
+        self.forced
+    }
+
+    /// Partial refreshes since the last full one.
+    pub fn partials(&self) -> u8 {
+        self.partials
+    }
+
+    /// When the panel may make its next full refresh.
+    pub fn full_allowed_at(&self) -> Option<Time> {
+        self.last_full
+            .map(|last| last + TimeDelta::seconds(super::timing::FULL_MINIMUM as i64 - 2))
     }
 
     /// What is physically on the panel, once it has been drawn.
@@ -527,6 +554,27 @@ mod tests {
         assert_eq!(pressed.step, Step::Full);
         panel.record(pressed, later + TimeDelta::seconds(5), false);
         assert!(!step(&mut panel, &snapshot, later + TimeDelta::seconds(70)).switch);
+    }
+
+    #[test]
+    fn a_full_refresh_asked_for_by_hand_waits_for_the_rest() {
+        let now: Time = "2026-12-12T14:00:00Z".parse().unwrap();
+        let snapshot = two_stops(now);
+        let mut panel = Planner::default();
+        let first = step(&mut panel, &snapshot, now);
+        panel.record(first, now, true);
+        // Nothing changed, but a full refresh was asked for: only after the
+        // panel has rested.
+        panel.force_full();
+        let soon = now + TimeDelta::seconds(60);
+        assert!(step(&mut panel, &snapshot, soon).step != Step::Full);
+        assert!(panel.forced());
+        assert_eq!(panel.full_allowed_at(), Some(now + TimeDelta::seconds(178)));
+        let rested = now + TimeDelta::seconds(180);
+        let forced = step(&mut panel, &snapshot, rested);
+        assert_eq!((&forced.step, forced.view), (&Step::Full, 0));
+        panel.record(forced, rested, true);
+        assert!(!panel.forced());
     }
 
     #[test]

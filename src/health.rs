@@ -16,7 +16,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use chrono::TimeDelta;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{collections::VecDeque, path::Path};
 
 /// Schema name of the panel status file.
 pub const PANEL_SCHEMA: &str = "ding-station-display.panel";
@@ -24,6 +24,77 @@ pub const PANEL_SCHEMA: &str = "ding-station-display.panel";
 pub const PANEL_VERSION: u32 = 1;
 /// Default location of the panel service's status file.
 pub const PANEL_STATUS: &str = "/panel/status.json";
+/// Where the local board leaves a manual refresh request for the panel
+/// service, next to its status file.
+pub const PANEL_COMMAND: &str = "command.json";
+/// Panel events kept in the status file.
+pub const PANEL_EVENTS: usize = 20;
+
+/// A refresh asked for on the diagnostics page.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PanelAction {
+    /// A thorough full refresh (once the panel has rested).
+    Full,
+    /// A fast full refresh (once the panel has rested).
+    Fast,
+    /// A partial refresh test: a window inverted and restored.
+    PartialTest,
+    /// The next stop, like the button.
+    Next,
+}
+
+impl PanelAction {
+    /// The form value and file name of the action.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Fast => "fast",
+            Self::PartialTest => "partial-test",
+            Self::Next => "next",
+        }
+    }
+
+    /// Parses [`Self::name`].
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Full, Self::Fast, Self::PartialTest, Self::Next]
+            .into_iter()
+            .find(|action| action.name() == name)
+    }
+}
+
+/// A manual refresh request (`/panel/command.json`).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PanelCommand {
+    /// What to do.
+    pub action: PanelAction,
+    /// When it was asked for; old requests are ignored.
+    pub requested_at: Time,
+}
+
+/// One refresh or request of the panel service, for the diagnostics.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct PanelEvent {
+    /// When it finished.
+    pub at: Option<Time>,
+    /// `full`, `fast`, `partial`, `partial-test`, `next` or `error`.
+    pub kind: String,
+    /// How long it took, in milliseconds.
+    pub ms: Option<u64>,
+    /// How long the controller reported BUSY while refreshing: near zero
+    /// means it did not refresh at all.
+    pub busy_ms: Option<u64>,
+    /// Partial windows.
+    pub windows: Option<usize>,
+    /// Pixels in those windows.
+    pub pixels: Option<usize>,
+    /// Asked for on the diagnostics page.
+    pub manual: bool,
+    /// Stop shown.
+    pub station: Option<String>,
+    /// What went wrong, if anything.
+    pub error: Option<String>,
+}
 
 /// The collector writes a snapshot at least every five minutes while it runs.
 const COLLECTOR_SILENCE: TimeDelta = TimeDelta::minutes(15);
@@ -63,6 +134,39 @@ pub struct PanelStatus {
     pub last_station: Option<String>,
     /// Error of the last refresh, if it failed.
     pub last_error: Option<String>,
+    /// Fast full refreshes since start (counted in `full_refreshes` too).
+    #[serde(default)]
+    pub fast_refreshes: u64,
+    /// The last refresh: `full`, `fast`, `partial` or `partial-test`.
+    #[serde(default)]
+    pub last_kind: Option<String>,
+    /// How long the controller reported BUSY during the last refresh.
+    #[serde(default)]
+    pub last_busy_ms: Option<u64>,
+    /// When the last full refresh finished.
+    #[serde(default)]
+    pub last_full_at: Option<Time>,
+    /// When the last partial refresh finished.
+    #[serde(default)]
+    pub last_partial_at: Option<Time>,
+    /// Partial refreshes since the last full one.
+    #[serde(default)]
+    pub partials_since_full: u64,
+    /// When the service plans to look again.
+    #[serde(default)]
+    pub next_refresh_at: Option<Time>,
+    /// Whether the panel can refresh partially at all.
+    #[serde(default)]
+    pub supports_partial: bool,
+    /// Devices and GPIO lines in use.
+    #[serde(default)]
+    pub wiring: Option<String>,
+    /// A manual full refresh waiting for the panel's rest.
+    #[serde(default)]
+    pub pending: Option<PanelCommand>,
+    /// The last refreshes and requests, newest first.
+    #[serde(default)]
+    pub events: VecDeque<PanelEvent>,
 }
 
 impl PanelStatus {
@@ -93,6 +197,12 @@ impl PanelStatus {
     /// All refreshes since start.
     pub fn refreshes(&self) -> u64 {
         self.full_refreshes + self.partial_refreshes
+    }
+
+    /// Records `event`, keeping the last [`PANEL_EVENTS`].
+    pub fn push(&mut self, event: PanelEvent) {
+        self.events.push_front(event);
+        self.events.truncate(PANEL_EVENTS);
     }
 }
 
