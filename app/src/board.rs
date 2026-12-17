@@ -14,8 +14,8 @@ use ding_departures::{
     config::{Language, Palette},
     model::{Snapshot, Time},
     render::{
-        self, Gait, Layout, MAX_SCALE, Options, PORTRAIT_HEIGHTS, PORTRAIT_WIDTH, Rect, RowBox,
-        Urgency, WIDTH,
+        self, Gait, HEIGHT, Layout, MAX_SCALE, Options, PORTRAIT_HEIGHTS, PORTRAIT_WIDTH, Rect,
+        RowBox, Urgency, WIDTH,
     },
 };
 use std::{
@@ -206,11 +206,12 @@ fn fit_into(width: f64, height: f64) -> Fit {
             css: (css.floor(), (css * layout / portrait_width).floor()),
         }
     } else {
-        // The board takes the area's proportions within limits: taller
-        // with more rows, or shorter with fewer rows on wide screens.
+        // Taller areas get a taller board with more rows. Wider ones keep
+        // the panel's proportions, centred: a shorter board would only
+        // show fewer, larger rows.
         let layout = (WIDTH as f64 * height / width)
             .floor()
-            .clamp(f64::from(render::MIN_HEIGHT), LANDSCAPE_MAX);
+            .clamp(HEIGHT as f64, LANDSCAPE_MAX);
         let css = width.min(height * WIDTH as f64 / layout);
         Fit {
             portrait: false,
@@ -1042,14 +1043,15 @@ mod tests {
             assert!(!fit.portrait);
             assert!(fit.css.0 <= width && fit.css.1 <= height);
         }
-        // A wide desktop window: the full area, with a shorter board.
+        // Wider than the panel: its proportions and rows, centred, as tall
+        // as the area.
         let wide = fit_into(1200.0, 700.0);
-        assert_eq!((wide.height, wide.css.0), (466.0, 1200.0));
-        assert!(wide.css.1 >= 699.0);
-        // Wider than the shortest board: as large as the height allows.
+        assert_eq!((wide.height, wide.css), (HEIGHT as f32, (1166.0, 700.0)));
         let sideways = fit_into(740.0, 300.0);
-        assert_eq!(sideways.height, render::MIN_HEIGHT);
-        assert_eq!(sideways.css, (625.0, 300.0));
+        assert_eq!(
+            (sideways.height, sideways.css),
+            (HEIGHT as f32, (500.0, 300.0))
+        );
         let tall = fit_into(1000.0, 1300.0);
         assert_eq!(tall.height, 1040.0);
         assert_eq!(tall.css, (1000.0, 1300.0));

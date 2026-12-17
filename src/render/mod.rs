@@ -27,9 +27,6 @@ mod pictogram;
 mod portrait;
 
 pub use canvas::{ACCENT, BLACK, Frame, HEIGHT, MAX_SCALE, Resolution, WHITE, WIDTH, colors};
-/// The shortest landscape board a browser may ask for, in layout pixels:
-/// wide screens get a shorter board with fewer rows rather than margins.
-pub const MIN_HEIGHT: f32 = 384.0;
 pub use portrait::{PORTRAIT_HEIGHTS, PORTRAIT_WIDTH, render_portrait};
 
 use crate::{
@@ -651,7 +648,7 @@ pub fn render_layout(
     let density = options.scale.clamp(1, MAX_SCALE) as f32 * options.resolution.factor();
     let height = options
         .height
-        .map_or(HEIGHT as f32, |height| height.round().max(MIN_HEIGHT));
+        .map_or(HEIGHT as f32, |height| height.round().max(HEIGHT as f32));
     let notice_top = height - LANDSCAPE_NOTICE.height;
     let mut frame = Frame::sized(palette, density, WIDTH as f32, height);
     if options.smooth {
@@ -1435,21 +1432,6 @@ mod tests {
             requests: Default::default(),
             sources: Default::default(),
         }
-    }
-
-    #[test]
-    fn wide_browser_boards_are_shorter_with_fewer_rows() {
-        let now: Time = "2026-12-11T17:00:00Z".parse().unwrap();
-        let data = sample(now, Some(5), 900);
-        let options = Options {
-            height: Some(300.0),
-            ..Options::default()
-        };
-        let fallback = (Language::De, Palette::Tricolor);
-        let (frame, layout) = render_layout(Some(&data), now, Some(0), fallback, options);
-        assert_eq!(layout.size, (WIDTH as f32, MIN_HEIGHT));
-        assert_eq!(frame.height, MIN_HEIGHT as usize);
-        assert!(layout.slots >= 3 && layout.slots < 6);
     }
 
     #[test]

@@ -98,7 +98,7 @@ impl Config {
             },
         };
         let spi = value("EPD_SPI_PATH", "/dev/epd-spi");
-        let gpio = value("EPD_GPIO_PATH", "/dev/epd-gpio");
+        let gpio = value("EPD_GPIO_PATH", "/dev/gpiochip0");
         let io = LinuxIo::open(Path::new(&spi), Path::new(&gpio), pins)?;
         Ok(Driver::new(io, self.model))
     }
@@ -375,7 +375,7 @@ fn listen_for_button() -> Result<()> {
         return Ok(());
     }
     let pin: u32 = pin.parse().context("invalid EPD_BUTTON_GPIO")?;
-    let chip = value("EPD_GPIO_PATH", "/dev/epd-gpio");
+    let chip = value("EPD_GPIO_PATH", "/dev/gpiochip0");
     let request = gpiocdev::Request::builder()
         .on_chip(&chip)
         .with_consumer("ding-station-display button")

@@ -584,6 +584,22 @@ a {
     gap: 6px;
   }
 }
+/* Phones held sideways: the board takes the whole screen height, so it
+   shows as many rows as the panel; notes and credits follow below. */
+@media (orientation: landscape) and (max-height: 480px) {
+  .board-page {
+    height: auto;
+  }
+  .board-frame {
+    flex: none;
+    /* The window less the page padding and the bar above. */
+    height: calc(100dvh - 54px);
+  }
+  .board-page > .source-note,
+  .board-page > .credits {
+    margin-top: 10px;
+  }
+}
 
 /* Settings and diagnostics */
 .card {

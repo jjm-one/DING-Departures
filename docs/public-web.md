@@ -23,7 +23,7 @@ Tap a saved stop to open its settings. Enter a walking time and enable **Show â€
 
 Use the notice buttons, arrow keys, or a swipe to change notice pages. Use the pause button or space bar to pause automatic paging. Notice pages advance every ten seconds while playback is active. The page counter stays fixed in place while the message text slides. A different notice heading cross-fades in place.
 
-The board uses a portrait layout on upright phones. On other screens it takes the area's proportions: taller with more rows (up to 1600 layout pixels high), or shorter with fewer rows on wide screens (down to 384 layout pixels high, 800 wide). The page is at most 1600 CSS pixels wide.
+The board uses a portrait layout on upright phones. On other screens it grows vertically to show more departures, up to 1600 layout pixels; on wider screens it keeps the panel's 5:3 proportions and rows, centred. On phones held sideways the board takes the full screen height, with notes and credits below. The page is at most 1600 CSS pixels wide.
 
 ### Animations and offline use
 

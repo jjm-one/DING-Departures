@@ -30,6 +30,8 @@ pub struct Passage {
     pub line: String,
     /// The platform letter (`"C"`).
     pub platform: String,
+    /// Where the vehicle goes, as SWU writes it (`"Science Park II"`).
+    pub direction: String,
     /// Departure in the timetable.
     pub scheduled: Time,
     /// Departure as SWU expects or saw it.
@@ -103,11 +105,11 @@ pub fn passages(payload: &Value, id: &str) -> Vec<Passage> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|row| {
-            row["StopPointCode"]
-                .as_str()
-                .and_then(stop_of)
-                .is_some_and(|stop| stop == id)
+        // Platform codes in DING's form must name this stop; other codes
+        // (some stops have numeric ones) belong to the stop asked for.
+        .filter(|row| match row["StopPointCode"].as_str() {
+            Some(code) if code.starts_with("de:") => stop_of(code).is_some_and(|stop| stop == id),
+            _ => true,
         })
         .filter_map(|row| {
             let time = |key: &str| {
@@ -122,6 +124,11 @@ pub fn passages(payload: &Value, id: &str) -> Vec<Passage> {
             Some(Passage {
                 line,
                 platform: row["PlatformName"].as_str().unwrap_or("").trim().to_owned(),
+                direction: row["DepartureDirectionText"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
                 scheduled: time("DepartureTimeScheduled")?,
                 actual: time("DepartureTimeActual")?,
             })
@@ -145,19 +152,43 @@ fn platform_key(platform: &str) -> String {
         .to_uppercase()
 }
 
+/// Whether SWU's and DING's directions share a name (`"Science Park II"`
+/// and `"Ulm Science Park II"`): a word of four letters or more in both.
+fn same_direction(swu: &str, ding: &str) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| word.chars().count() >= 4)
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let ding = words(ding);
+    words(swu).iter().any(|word| ding.contains(word))
+}
+
+/// The one passage `keep` leaves, if exactly one.
+fn only<'a>(passages: &[&'a Passage], keep: impl Fn(&Passage) -> bool) -> Option<&'a Passage> {
+    let mut kept = passages.iter().filter(|passage| keep(passage));
+    match (kept.next(), kept.next()) {
+        (Some(one), None) => Some(*one),
+        _ => None,
+    }
+}
+
 /// Puts SWU's actual times on the DING departures they match: same line and
-/// scheduled time. DING and SWU name platforms differently, so the platform
-/// only decides between two SWU rows of the same line and minute (both
-/// directions at once, say); if it cannot, DING's time stays. Cancelled
-/// rows are left alone; SWU does not report cancellations. Returns how many
-/// rows took SWU's time.
+/// scheduled minute (SWU sometimes adds seconds, DING never does). DING and
+/// SWU name platforms and directions differently, so they only decide
+/// between several SWU rows of the same line and minute (both directions at
+/// once, say): the platform first, then the direction; if neither does,
+/// DING's time stays. Cancelled rows are left alone; SWU does not report
+/// cancellations. Returns how many rows took SWU's time.
 pub fn merge(departures: &mut [Departure], passages: &[Passage]) -> usize {
     let mut merged = 0;
     for row in departures.iter_mut().filter(|row| !row.cancelled) {
         let candidates: Vec<&Passage> = passages
             .iter()
             .filter(|passage| {
-                same_line(&passage.line, &row.line) && passage.scheduled == row.planned_at
+                same_line(&passage.line, &row.line)
+                    && (passage.scheduled - row.planned_at).num_seconds().abs() < 60
             })
             .collect();
         let chosen = match candidates.as_slice() {
@@ -165,13 +196,14 @@ pub fn merge(departures: &mut [Departure], passages: &[Passage]) -> usize {
             [] => None,
             several => {
                 let platform = platform_key(&row.platform);
-                let mut same = several
-                    .iter()
-                    .filter(|passage| platform_key(&passage.platform) == platform);
-                match (same.next(), same.next()) {
-                    (Some(one), None) => Some(*one),
-                    _ => None,
-                }
+                only(several, |passage| {
+                    platform_key(&passage.platform) == platform
+                })
+                .or_else(|| {
+                    only(several, |passage| {
+                        same_direction(&passage.direction, &row.destination)
+                    })
+                })
             }
         };
         if let Some(passage) = chosen {
@@ -187,7 +219,7 @@ pub fn merge(departures: &mut [Departure], passages: &[Passage]) -> usize {
 
 /// How long after DING's time a departure is kept for SWU: SWU lists
 /// vehicles until they actually leave, often after DING dropped them.
-pub const GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+pub const GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
 
 /// Lays SWU's times over departures parsed with `GRACE` (see
 /// `feed::parse_from`), then drops those gone by `now`: a late tram that
@@ -307,11 +339,146 @@ mod tests {
         assert_eq!(order[..2], ["2", "12"]);
     }
 
+    /// Ehinger Tor on 16 December 2026 at 08:28:33: SWU's answer and DING's
+    /// departures for the same minute.
+    #[test]
+    fn wednesday_morning_at_ehinger_tor() {
+        let entry = |code: &str,
+                     platform: &str,
+                     line: &str,
+                     direction: &str,
+                     scheduled: &str,
+                     actual: &str| {
+            serde_json::json!({
+                "StopPointCode": code, "PlatformName": platform, "RouteNumber": line.parse::<u32>().unwrap(),
+                "RouteName": line, "Status": 1, "DepartureDirectionText": direction,
+                "DepartureTimeScheduled": format!("2026-12-16T{scheduled}+01:00"),
+                "DepartureTimeActual": format!("2026-12-16T{actual}+01:00"),
+            })
+        };
+        let payload = serde_json::json!({"StopPassage": {"StopNumber": 1350, "State": "ok", "DepartureData": [
+            entry("de:08421:1350:1:B", "B", "11", "Schulungsfahrt", "08:24:18", "08:27:59"),
+            entry("de:08421:1350:1:C", "C", "2", "Science Park II", "08:27:00", "08:28:01"),
+            entry("de:08421:1350:1:E_Bau", "E", "7", "Kasernstraße", "08:31:00", "08:31:00"),
+            entry("de:08421:1350:1:C", "C", "2", "Science Park II", "08:32:00", "08:32:12"),
+            entry("de:08421:1350:1:B", "B", "7", "Jungingen", "08:31:00", "08:32:40"),
+            entry("de:08421:1350:1:E_Bau", "E", "11", "Ringverkehr", "08:33:00", "08:33:00"),
+            entry("de:08421:1350:1:B", "B", "12", "ZOB", "08:33:00", "08:33:09"),
+            entry("de:08421:1350:1:D", "D", "2", "Kuhberg", "08:30:00", "08:33:37"),
+            entry("de:08421:1350:1:D", "D", "4", "Wiblingen", "08:34:00", "08:34:00"),
+            entry("de:08421:1350:1:C", "C", "1", "Böfingen", "08:35:00", "08:35:16"),
+        ]}});
+        let passages = passages(&payload, "de:08421:1350");
+        assert_eq!(passages.len(), 10);
+        let local = |time: &str| at(&format!("2026-12-16T{time}+01:00"));
+        // DING's departures (with DING's own minute-precise live times).
+        let ding = [
+            (
+                "37",
+                "Bermaringen Bockgasse",
+                "Bstg. E",
+                "08:25:00",
+                "08:30:00",
+            ),
+            ("2", "Kuhberg", "Bstg. D", "08:30:00", "08:33:00"),
+            ("7", "Kasernstraße", "Bstg. E", "08:31:00", "08:31:00"),
+            ("7", "Jungingen", "Bstg. B", "08:31:00", "08:32:00"),
+            ("2", "Science Park II", "Bstg. C", "08:32:00", "08:32:00"),
+            ("12", "ZOB", "Bstg. B", "08:33:00", "08:33:00"),
+            ("11", "Eggingen", "Bstg. E", "08:33:00", "08:33:00"),
+            ("4", "Wiblingen", "Bstg. D", "08:34:00", "08:34:00"),
+            ("1", "Böfingen", "Bstg. C", "08:35:00", "08:35:00"),
+            ("2", "Kuhberg", "Bstg. D", "08:35:00", "08:35:00"),
+        ];
+        let mut rows: Vec<Departure> = ding
+            .iter()
+            .map(
+                |(line, destination, platform, planned, predicted)| Departure {
+                    destination: (*destination).into(),
+                    ..row(
+                        line,
+                        platform,
+                        &format!("2026-12-16T{planned}+01:00"),
+                        Some(&format!("2026-12-16T{predicted}+01:00")),
+                    )
+                },
+            )
+            .collect();
+        let merged = sharpen(&mut rows, &passages, local("08:28:33"));
+        assert_eq!(merged, 8);
+        let shown: Vec<(&str, &str, Time)> = rows
+            .iter()
+            .map(|row| (row.line.as_str(), row.destination.as_str(), row.effective()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("37", "Bermaringen Bockgasse", local("08:30:00")),
+                ("7", "Kasernstraße", local("08:31:00")),
+                ("2", "Science Park II", local("08:32:12")),
+                ("7", "Jungingen", local("08:32:40")),
+                ("11", "Eggingen", local("08:33:00")),
+                ("12", "ZOB", local("08:33:09")),
+                ("2", "Kuhberg", local("08:33:37")),
+                ("4", "Wiblingen", local("08:34:00")),
+                ("2", "Kuhberg", local("08:35:00")),
+                ("1", "Böfingen", local("08:35:16")),
+            ]
+        );
+        // Delays as the board shows them: 3:37 late is 4 minutes, 1:40 is 2.
+        let delay = |line: &str, destination: &str| {
+            rows.iter()
+                .find(|row| row.line == line && row.destination == destination)
+                .and_then(Departure::delay_minutes)
+        };
+        assert_eq!(delay("2", "Kuhberg"), Some(4));
+        assert_eq!(delay("7", "Jungingen"), Some(2));
+        assert_eq!(delay("7", "Kasernstraße"), Some(0));
+    }
+
+    #[test]
+    fn swu_seconds_numeric_codes_and_directions_still_match() {
+        // Scheduled with seconds, on a platform with a numeric code.
+        let payload = serde_json::json!({"StopPassage": {"State": "ok", "DepartureData": [
+            {"StopPointCode": "170192", "PlatformName": "1", "RouteNumber": 5, "RouteName": "5",
+             "DepartureDirectionText": "Wiblingen", "DepartureTimeScheduled": "2026-12-16T08:24:18+01:00",
+             "DepartureTimeActual": "2026-12-16T08:26:00+01:00"},
+            {"StopPointCode": "de:08421:9999:1:A", "PlatformName": "A", "RouteNumber": 5, "RouteName": "5",
+             "DepartureDirectionText": "Wiblingen", "DepartureTimeScheduled": "2026-12-16T08:24:00+01:00",
+             "DepartureTimeActual": "2026-12-16T08:29:00+01:00"}
+        ]}});
+        let found = passages(&payload, "de:08421:1350");
+        assert_eq!(found.len(), 1);
+        let mut rows = vec![row("5", "Bstg. 1", "2026-12-16T08:24:00+01:00", None)];
+        assert_eq!(merge(&mut rows, &found), 1);
+        assert_eq!(rows[0].predicted_at, Some(at("2026-12-16T08:26:00+01:00")));
+        // Two rows of a line and minute, platforms unknown to DING: the
+        // direction decides.
+        let passage = |direction: &str, actual: &str| Passage {
+            line: "7".into(),
+            platform: "?".into(),
+            direction: direction.into(),
+            scheduled: at("2026-12-16T08:31:00+01:00"),
+            actual: at(actual),
+        };
+        let both = [
+            passage("Kasernstraße", "2026-12-16T08:31:30+01:00"),
+            passage("Jungingen", "2026-12-16T08:32:40+01:00"),
+        ];
+        let mut rows = vec![Departure {
+            destination: "Ulm Jungingen".into(),
+            ..row("7", "", "2026-12-16T08:31:00+01:00", None)
+        }];
+        assert_eq!(merge(&mut rows, &both), 1);
+        assert_eq!(rows[0].predicted_at, Some(at("2026-12-16T08:32:40+01:00")));
+    }
+
     #[test]
     fn ambiguous_matches_keep_ding_times() {
         let passage = |platform: &str| Passage {
             line: "7".into(),
             platform: platform.into(),
+            direction: String::new(),
             scheduled: at("2026-12-14T15:11:00+01:00"),
             actual: at("2026-12-14T15:13:00+01:00"),
         };

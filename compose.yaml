@@ -84,7 +84,7 @@ services:
       EPD_BUTTON_GPIO: ${EPD_BUTTON_GPIO:-none}
     devices:
       - "${EPD_SPI_DEVICE:-/dev/spidev0.0}:/dev/epd-spi:rw"
-      - "${EPD_GPIO_DEVICE:-/dev/gpiochip0}:/dev/epd-gpio:rw"
+      - "${EPD_GPIO_DEVICE:-/dev/gpiochip0}:/dev/gpiochip0:rw"
     volumes:
       - board-data:/data:ro
       - panel-state:/panel
