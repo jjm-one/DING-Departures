@@ -515,6 +515,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nothing_due_keeps_dings_requests_five_minutes_apart() {
+        let now: Time = "2026-12-20T02:00:05Z".parse().unwrap();
+        // Night: no departures, or only ones hours away.
+        assert_eq!(poll_seconds(&[], now, Some(5)), 300);
+        let later = |minutes: i64| departure(now, minutes * 60, false);
+        assert_eq!(poll_seconds(&[later(180)], now, Some(5)), 300);
+        // The panel's minute refreshes do not change that: aligned, the
+        // requests stay at least four minutes apart.
+        let interval = aligned(now, poll_seconds(&[later(180)], now, Some(5)));
+        assert!((241..=300).contains(&interval), "{interval}");
+        // Leaving soon: every half minute.
+        assert_eq!(poll_seconds(&[later(8)], now, Some(5)), 30);
+    }
+
+    #[test]
     fn requests_land_shortly_before_the_panel_draws() {
         let at = |text: &str| -> Time { text.parse().unwrap() };
         let into = |now: Time, seconds: u64| (now.timestamp() + seconds as i64).rem_euclid(60);
@@ -534,7 +549,8 @@ mod tests {
             assert_eq!(into(now, half) % 30, 10);
             // Five minutes: at :40, within the last minute.
             let five = aligned(now, 300);
-            assert!((150..=330).contains(&five), "{five}");
+            // Throttled while nothing is due: still about five minutes.
+            assert!((241..=300).contains(&five), "{five}");
             assert_eq!(into(now, five), 40);
         }
     }

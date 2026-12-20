@@ -17,7 +17,7 @@ use ding_departures::{
     model::{Snapshot, Time},
     panel::{Driver, LinuxIo, Model, Partial, PartialCycle, PartialMode, Pins, Refresh, Region},
     refresh::{
-        CLEAN_INTERVAL, MAX_WINDOWS, Planner, Setup, Step, content, simulate,
+        CLEAN_INTERVAL, MAX_PARTIALS, MAX_WINDOWS, Planner, Setup, Step, content, simulate,
         timing::{FULL_MINIMUM, PARTIAL_MINIMUM, poll_seconds},
         windows,
     },
@@ -60,6 +60,8 @@ struct Config {
     partial_mode: PartialMode,
     /// Whether partial windows share a set-up (`EPD_PARTIAL_CYCLE`).
     partial_cycle: PartialCycle,
+    /// Partial refreshes before a full one (`EPD_MAX_PARTIALS`).
+    max_partials: u8,
 }
 
 impl Config {
@@ -84,6 +86,15 @@ impl Config {
                     format!("EPD_PARTIAL_MODE must be previous, white or inverted, not {mode:?}")
                 })?
             },
+            max_partials: {
+                let value = value("EPD_MAX_PARTIALS", &MAX_PARTIALS.to_string());
+                value
+                    .trim()
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|count| (1..=240).contains(count))
+                    .with_context(|| format!("EPD_MAX_PARTIALS must be 1 to 240, not {value:?}"))?
+            },
             partial_cycle: {
                 let cycle = value("EPD_PARTIAL_CYCLE", "window");
                 PartialCycle::parse(&cycle).with_context(|| {
@@ -104,6 +115,7 @@ impl Config {
             model: self.model,
             partial: self.partial,
             minimum: self.minimum,
+            max_partials: self.max_partials,
         }
     }
 
@@ -198,6 +210,7 @@ fn main() -> Result<()> {
     display.partial_cycle = config.partial_cycle;
     status.partial_mode = Some(config.partial_mode.name().into());
     status.partial_cycle = Some(config.partial_cycle.name().into());
+    status.max_partials = Some(config.max_partials);
     let plans: Arc<Mutex<Option<Planned>>> = Arc::default();
     let mut last_partial: Option<LastPartial> = None;
     let mut panel = Planner::default();

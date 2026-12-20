@@ -51,8 +51,8 @@ Partial refresh changes black and white pixels in small windows clear of red. Re
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
 | Partial windows            | Use strips of at most 48 rows, up to 16 per refresh, top first, each in its own controller cycle, and keep them clear of visible red ink.     |
 | Red additions and movement | Wait for a full refresh. A new red mark can appear in black while the panel waits.                                                            |
-| Red removal                | Wait up to ten minutes when a mark goes away. Data-driven changes such as delays or cancellations allow up to five minutes.                   |
-| Cleanup                    | Plan cleanup after ten partial refreshes or an hour and combine it with a scheduled full refresh when possible.                               |
+| Red removal                | Wait up to three minutes (one panel rest) when a mark goes away. Data-driven changes such as delays or cancellations wait up to a minute.     |
+| Cleanup                    | Plan cleanup after 60 partial refreshes (`EPD_MAX_PARTIALS`) or an hour and combine it with a scheduled full refresh when possible.           |
 | Notices                    | Change pages during full refreshes. The planner considers a page change after three minutes and allows a dedicated refresh after six minutes. |
 
 ### Check and trigger refreshes

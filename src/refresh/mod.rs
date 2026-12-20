@@ -22,9 +22,11 @@ use crate::{
 use std::{collections::HashSet, time::Duration};
 use timing::pace;
 
-/// Partial refreshes leave faint ghosts; a full refresh clears them at the
-/// latest after this many partial ones (or after an hour).
-pub const MAX_PARTIALS: u8 = 10;
+/// Partial refreshes can leave faint ghosts; a full refresh clears them at
+/// the latest after this many partial ones (`EPD_MAX_PARTIALS`), and a
+/// thorough one comes every hour anyway. Red changes bring full refreshes
+/// far more often than this.
+pub const MAX_PARTIALS: u8 = 60;
 
 /// Fast full refreshes clean up less thoroughly than the normal one, which
 /// therefore runs at least this often (and first after start).
@@ -33,12 +35,14 @@ pub const CLEAN_INTERVAL: Duration = Duration::from_secs(3600);
 /// How far ahead to look for red that will change.
 pub const LOOKAHEAD_MINUTES: i64 = 3;
 
-/// Red that only goes away waits at most this long for a full refresh.
-pub const REMOVAL_GRACE: Duration = Duration::from_secs(600);
+/// Red that only goes away waits at most this long for a full refresh,
+/// one panel rest.
+pub const REMOVAL_GRACE: Duration = Duration::from_secs(180);
 
 /// Red that new data brings (a delay, a cancellation) waits at most this
-/// long for a full refresh that happens anyway.
-pub const DATA_GRACE: Duration = Duration::from_secs(300);
+/// long for a full refresh that happens anyway: a minute, so changes in
+/// consecutive answers share one.
+pub const DATA_GRACE: Duration = Duration::from_secs(60);
 
 /// Stops and notice pages turn with full refreshes the panel makes anyway,
 /// or on their own when red is not about to change. After this long on one

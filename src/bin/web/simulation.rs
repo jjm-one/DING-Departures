@@ -117,6 +117,9 @@ fn run(
             model,
             partial: model.partial() && status.mode == "partial",
             minimum: status.interval_seconds.max(30),
+            max_partials: status
+                .max_partials
+                .unwrap_or(ding_departures::refresh::MAX_PARTIALS),
         },
         _ => Setup::new(model),
     };

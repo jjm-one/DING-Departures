@@ -31,6 +31,8 @@ pub struct Setup {
     pub partial: bool,
     /// Shortest interval between refreshes, in seconds.
     pub minimum: u64,
+    /// Partial refreshes before a full one clears ghosting.
+    pub max_partials: u8,
 }
 
 impl Setup {
@@ -46,6 +48,7 @@ impl Setup {
             } else {
                 super::timing::FULL_MINIMUM
             },
+            max_partials: MAX_PARTIALS,
         }
     }
 
@@ -264,7 +267,7 @@ impl Planner {
             list,
             partial: setup.partial,
             full_allowed,
-            cleanup_due: self.partials >= MAX_PARTIALS
+            cleanup_due: self.partials >= setup.max_partials
                 || self
                     .last_full
                     .is_some_and(|last| elapsed(last, now) >= CLEAN_INTERVAL),

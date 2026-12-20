@@ -207,6 +207,9 @@ pub struct PanelStatus {
     /// Whether partial windows share a set-up (`EPD_PARTIAL_CYCLE`).
     #[serde(default)]
     pub partial_cycle: Option<String>,
+    /// Partial refreshes before a full one (`EPD_MAX_PARTIALS`).
+    #[serde(default)]
+    pub max_partials: Option<u8>,
     /// When the panel may make its next full refresh, after its rest.
     #[serde(default)]
     pub full_allowed_at: Option<Time>,
