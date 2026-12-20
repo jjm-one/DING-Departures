@@ -27,7 +27,7 @@ The board uses a portrait layout on upright phones. On other screens it grows ve
 
 ### Animations and offline use
 
-Animations follow the system's reduced-motion preference on first use. The setting controls walking figures, urgency glows, row changes, notice transitions, and the live signal. With animations off, the board uses still pictograms and urgency outlines.
+Animations follow the system's reduced-motion preference on first use. The setting controls walking figures, urgency glows, row changes, notice transitions, and the live signal. With animations off, the board uses still pictograms and the same row tints, steady.
 
 The service worker caches the app shell and assets for offline use. Departure and search requests still go to the server. An open app can continue showing its last received departures when a request fails.
 

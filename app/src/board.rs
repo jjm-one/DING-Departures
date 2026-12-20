@@ -347,13 +347,14 @@ impl BoardView {
             return;
         }
         let started = crate::now_ms();
-        // Animated, the canvas draws figures and tints; otherwise the board
-        // looks as on the panel.
+        // The canvas tints urgent and late rows itself, steady or pulsing;
+        // animated, it also draws the moving figures.
         let options = Options {
             scale,
             smooth: true,
             page: Some(page),
             animated: motion,
+            tinted: true,
             height: (!fit.portrait).then_some(fit.height),
             row_offset: self.row_offset,
             ..Options::default()
@@ -516,7 +517,7 @@ impl BoardView {
                     context.begin_path();
                     context.rect(0.0, header, f64::from(shown.width), bottom - header);
                     context.clip();
-                    rows_overlay(context, &placed, &self.tints, now_ms);
+                    rows_overlay(context, &placed, &self.tints, now_ms, true);
                     context.restore();
                     status_overlay(context, shown, now_ms);
                     false
@@ -534,21 +535,26 @@ impl BoardView {
             if !full {
                 restore(context, shown);
             }
-            let placed: Vec<Placed> = shown
+            let placed = resting(shown);
+            rows_overlay(context, &placed, &self.tints, now_ms, true);
+            status_overlay(context, shown, now_ms);
+        } else if !motion && full {
+            // Without motion the same tints, steady: no fading, no pulse.
+            let steady: HashMap<String, TintState> = shown
                 .layout
                 .rows
                 .iter()
-                .map(|row| Placed {
-                    row,
-                    density: shown.density,
-                    width: f64::from(shown.width),
-                    dx: 0.0,
-                    dy: 0.0,
-                    alpha: 1.0,
+                .map(|row| {
+                    let state = TintState {
+                        kind: Kind::of(row),
+                        since: f64::NEG_INFINITY,
+                        from: WHITE_TINT,
+                    };
+                    (row.key.clone(), state)
                 })
                 .collect();
-            rows_overlay(context, &placed, &self.tints, now_ms);
-            status_overlay(context, shown, now_ms);
+            let placed = resting(shown);
+            rows_overlay(context, &placed, &steady, 0.0, false);
         }
         context.set_global_alpha(1.0);
     }
@@ -952,12 +958,31 @@ fn moving_rows<'a>(
         .collect()
 }
 
-/// Tints behind urgent and "too late" rows, and the moving figures.
+/// The rows of `shown` where they rest, for [`rows_overlay`].
+fn resting(shown: &Rendered) -> Vec<Placed<'_>> {
+    shown
+        .layout
+        .rows
+        .iter()
+        .map(|row| Placed {
+            row,
+            density: shown.density,
+            width: f64::from(shown.width),
+            dx: 0.0,
+            dy: 0.0,
+            alpha: 1.0,
+        })
+        .collect()
+}
+
+/// Tints behind urgent and "too late" rows, and with `figures` the moving
+/// figures.
 fn rows_overlay(
     context: &CanvasRenderingContext2d,
     placed: &[Placed],
     tints: &HashMap<String, TintState>,
     now_ms: f64,
+    figures: bool,
 ) {
     for item in placed {
         let row = item.row;
@@ -993,7 +1018,7 @@ fn rows_overlay(
             context.fill_rect(x, y, w, h);
             context.restore();
         }
-        if let Some(figure) = row.walker {
+        if let Some(figure) = row.walker.filter(|_| figures) {
             context.set_global_alpha(item.alpha);
             walker(
                 context,

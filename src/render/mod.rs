@@ -59,6 +59,10 @@ const MIN_ROW: f32 = 52.0;
 const BADGE_WIDTH: f32 = 80.0;
 /// Weight of the red line through a cancelled departure.
 const CANCEL_STROKE: f32 = 4.0;
+/// Red bars at both ends of a row to leave for now: width and the gap to
+/// the row's top and bottom.
+const URGENT_BAR: f32 = 8.0;
+const URGENT_INSET: f32 = 6.0;
 const BADGE_HEIGHT: f32 = 38.0;
 const WALK_X: f32 = 662.0;
 /// Top of the notice block when the stop has service notices.
@@ -244,9 +248,12 @@ pub struct Options {
     /// Height in layout pixels for a taller board in a browser, with more
     /// rows (at least [`HEIGHT`]); the panel's is fixed.
     pub height: Option<f32>,
-    /// For a browser that animates: no outlines around urgent "leave"
-    /// cells and no pictograms where it draws moving figures.
+    /// For a browser that animates: no pictograms where it draws moving
+    /// figures.
     pub animated: bool,
+    /// For a browser that tints urgent rows itself: no red bars at their
+    /// ends.
+    pub tinted: bool,
     /// Departure rows skipped at the top, for a browser board scrolled down
     /// to later departures; 0 on the panel.
     pub row_offset: usize,
@@ -268,7 +275,8 @@ pub struct Rect {
     pub height: f32,
 }
 
-/// How urgently a row's "leave in" cell asks to go; outlined in red.
+/// How urgently a row asks to go: red bars at its ends on the panel, a
+/// tint in the browser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Urgency {
     /// Two minutes or one minute left.
@@ -310,7 +318,7 @@ pub struct RowBox {
     pub top: f32,
     /// Height.
     pub height: f32,
-    /// The red outline of the "leave in" cell, if shown.
+    /// How urgent the row is, if at all.
     pub urgency: Option<Urgency>,
     /// The "leave in" cell.
     pub leave: Option<Rect>,
@@ -863,6 +871,9 @@ pub fn render_layout(
                 ),
             );
         }
+        if placed.urgency.is_some() && !options.tinted {
+            urgent_bars(&mut frame, y, row_height, WIDTH as f32, URGENT_BAR);
+        }
         layout.rows.push(placed);
     }
     if visible == 0 {
@@ -889,7 +900,6 @@ fn departure_row(
     middle: f32,
     lang: Language,
 ) {
-    let text = |de, en| lang.pick(de, en);
     // Line badge: [pictogram] number, the number centred in the space left over.
     let top = middle - BADGE_HEIGHT / 2.0;
     frame.badge(LEFT, top, BADGE_WIDTH, BADGE_HEIGHT, BLACK);
@@ -955,38 +965,12 @@ fn departure_row(
         },
     );
     if row.cancelled {
-        // One red line through line, destination, platform and time;
+        // One line through line, destination, platform and time;
         // "cancelled" stays readable next to it.
         let path = segment(LEFT - 4.0, middle, columns.planned + 4.0, middle);
-        frame.stroke_path(path, CANCEL_STROKE, ACCENT);
+        frame.stroke_path(path, CANCEL_STROKE, BLACK);
     }
-    let (status, style) = if row.cancelled {
-        (
-            text("Fällt aus", "Cancelled").to_owned(),
-            Text {
-                color: ACCENT,
-                ..bold(SMALL)
-            },
-        )
-    } else if let Some(delay) = row.delay_minutes() {
-        // Early departures are as important as late ones: leave sooner or
-        // miss them. A real minus sign, as wide as the plus.
-        if delay == 0 {
-            (text("pünktlich", "on time").to_owned(), regular(SMALL))
-        } else {
-            let sign = if delay > 0 { '+' } else { '\u{2212}' };
-            (
-                format!("{sign}{} min", delay.unsigned_abs()),
-                Text {
-                    color: ACCENT,
-                    ..bold(LABEL)
-                },
-            )
-        }
-    } else {
-        // Without live data nothing says the departure is on time.
-        (text("laut Plan", "as scheduled").to_owned(), regular(SMALL))
-    };
+    let (status, style) = status_text(row, lang, SMALL, LABEL);
     frame.text(
         &status,
         columns.status,
@@ -1000,11 +984,44 @@ fn departure_row(
     );
 }
 
-/// The "leave in" cell. From two minutes before leaving, a red outlined
-/// badge marks the row; inside it, the countdown, NOW and RUN are black. The
-/// red outline stays exactly the same until the row is due, so the
-/// minute-by-minute changes inside it are black and white only, which a
-/// panel can show with a quick partial refresh, while the red stays.
+/// The live column: on time, a delay or early departure, cancelled, or as
+/// scheduled; all black, so a panel updates it with a partial refresh.
+/// `small` for words, `large` for minutes.
+fn status_text(row: &Departure, lang: Language, small: f32, large: f32) -> (String, Text) {
+    let text = |de, en| lang.pick(de, en).to_owned();
+    if row.cancelled {
+        return (text("Fällt aus", "Cancelled"), bold(small));
+    }
+    match row.delay_minutes() {
+        // Without live data nothing says the departure is on time.
+        None => (text("laut Plan", "as scheduled"), regular(small)),
+        Some(0) => (text("pünktlich", "on time"), regular(small)),
+        // Early departures are as important as late ones: leave sooner or
+        // miss them. A real minus sign, as wide as the plus.
+        Some(delay) => {
+            let sign = if delay > 0 { '+' } else { '\u{2212}' };
+            (format!("{sign}{} min", delay.unsigned_abs()), bold(large))
+        }
+    }
+}
+
+/// Red bars at both ends of a row to leave for now (`width`: the board's).
+/// Nothing else is drawn there, so the row's content updates with partial
+/// refreshes while the bars stay; they only change when the row starts or
+/// stops being urgent, or moves.
+fn urgent_bars(frame: &mut Frame, top: f32, height: f32, width: f32, bar: f32) {
+    let (y, h) = (
+        (top + URGENT_INSET).round(),
+        (height - 2.0 * URGENT_INSET).round(),
+    );
+    let edge = ((LEFT - bar) / 2.0).floor().max(2.0);
+    frame.rect(edge, y, bar, h, ACCENT);
+    frame.rect(width - edge - bar, y, bar, h, ACCENT);
+}
+
+/// The "leave in" cell: countdown, NOW, RUN or too late, with its
+/// pictogram, all black. Urgent rows get red bars at both ends instead (see
+/// [`urgent_bars`]).
 #[allow(clippy::too_many_arguments)]
 fn walk_cell(
     frame: &mut Frame,
@@ -1035,14 +1052,7 @@ fn walk_cell(
         _ => bold(LABEL),
     };
     const GAP: f32 = 4.0;
-    // Animated, the browser tints urgent rows instead of outlining them.
-    let urgent = !calm && matches!(state, Walk::Countdown(1..=2) | Walk::Now | Walk::Run);
-    if urgent && !animated {
-        let top = middle - BADGE_HEIGHT / 2.0;
-        frame.badge_outline(cell_x, top, width, BADGE_HEIGHT, ACCENT);
-    }
-    // Pictogram and label centred together as one group, with or without
-    // the outline, so they stay in place when it appears.
+    // Pictogram and label centred together as one group.
     let (x0, _, x1, _) = ink(&label, style.size, style.bold).unwrap_or_default();
     let group = ICON + GAP + (x1 - x0);
     let left = (cell_x + (width - group) / 2.0).round();
@@ -1522,23 +1532,21 @@ mod tests {
         data.boards[0].departures[0].cancelled = true;
         let frame = render(Some(&data), now, None, (Language::De, Palette::Tricolor));
         let columns = Columns::new(false);
-        let thickness = |x: f32| {
+        let thickness = |x: f32, ink: u8| {
             (ROWS_TOP as usize..ROWS_TOP as usize + 52)
-                .filter(|&y| frame.pixels[y * WIDTH + x as usize] == ACCENT)
+                .filter(|&y| frame.pixels[y * WIDTH + x as usize] == ink)
                 .count()
         };
-        // A red line of even weight from the line badge to the time.
-        for x in [
-            LEFT + 2.0,
-            LEFT + BADGE_WIDTH / 2.0,
-            columns.destination + 2.0,
-            columns.platform,
-            columns.planned - 10.0,
-        ] {
-            assert_eq!(thickness(x), CANCEL_STROKE as usize, "at x = {x}");
+        // A black line of even weight from before the line badge to after
+        // the time, where nothing else is drawn; black, so a partial
+        // refresh can draw and remove it.
+        for x in [LEFT - 2.0, columns.destination - 4.0, columns.planned + 2.0] {
+            assert_eq!(thickness(x, BLACK), CANCEL_STROKE as usize, "at x = {x}");
         }
-        // It ends after the time, so the red "cancelled" stays readable.
-        assert_eq!(thickness(columns.planned + 8.0), 0);
+        // It ends after the time, so "cancelled" stays readable; the row
+        // has no red at all.
+        assert_eq!(thickness(columns.planned + 8.0, BLACK), 0);
+        assert!((0..WIDTH).all(|x| thickness(x as f32, ACCENT) == 0));
     }
 
     #[test]
@@ -1605,15 +1613,15 @@ mod tests {
     }
 
     #[test]
-    fn the_red_outline_stays_put_while_the_countdown_changes() {
+    fn the_red_bars_stay_put_while_the_countdown_changes() {
         let now: Time = "2026-12-11T17:00:00Z".parse().unwrap();
         let fallback = (Language::De, Palette::Tricolor);
-        // The walk cell of the first row.
+        // The walk cell of the first row and the bar at its end.
         let cell = |seconds: i64| -> Vec<u8> {
             let frame = render(Some(&sample(now, Some(5), seconds)), now, None, fallback);
             (ROWS_TOP as usize..ROWS_TOP as usize + 52)
                 .flat_map(|y| {
-                    frame.pixels[y * WIDTH + WALK_X as usize - 8..y * WIDTH + 788].to_vec()
+                    frame.pixels[y * WIDTH + WALK_X as usize - 8..y * WIDTH + WIDTH].to_vec()
                 })
                 .collect()
         };
@@ -1627,11 +1635,11 @@ mod tests {
             // Only black content changes: a partial refresh can show it.
             assert!(
                 red(&pair[0]) == red(&pair[1]),
-                "the red outline must not change"
+                "the red bar must not change"
             );
             assert!(pair[0] != pair[1], "the content must change");
         }
-        // Before ("3 min") and after ("too late"), the cell has no red at all.
+        // Before ("3 min") and after ("too late"), the row has no red at all.
         assert!(!cell(540).contains(&ACCENT));
         assert!(!cell(240).contains(&ACCENT));
     }
@@ -1931,9 +1939,9 @@ mod tests {
     }
 
     #[test]
-    fn leave_cells_keep_their_place_with_and_without_the_outline() {
+    fn leave_cells_are_black_and_urgent_rows_get_red_bars_at_both_ends() {
         let now: Time = "2026-12-12T14:00:00Z".parse().unwrap();
-        // Leave in 3 minutes (no outline) and in 2 minutes (outlined).
+        // Leave in 2 minutes (urgent) and in 3 minutes.
         let data = crate::refresh::sample(now, &[8, 9]);
         let (frame, layout) = render_layout(
             Some(&data),
@@ -1946,19 +1954,42 @@ mod tests {
         assert_eq!(layout.rows[1].urgency, None);
         // "2 min" and "3 min" differ by a pixel at most; left-aligned, the
         // plain cell would start 20 pixels further left.
-        let outlined = cell_ink(&frame, layout.rows[0].leave.unwrap(), BLACK).unwrap();
+        let urgent = cell_ink(&frame, layout.rows[0].leave.unwrap(), BLACK).unwrap();
         let plain = cell_ink(&frame, layout.rows[1].leave.unwrap(), BLACK).unwrap();
         let centre = |(left, right): (usize, usize)| (left + right) as f32 / 2.0;
         assert!(
-            (centre(outlined) - centre(plain)).abs() <= 1.0,
-            "{outlined:?} {plain:?}"
+            (centre(urgent) - centre(plain)).abs() <= 1.0,
+            "{urgent:?} {plain:?}"
         );
-        assert!(outlined.0.abs_diff(plain.0) <= 1, "{outlined:?} {plain:?}");
-        assert!(cell_ink(&frame, layout.rows[1].leave.unwrap(), ACCENT).is_none());
+        // No red in the cells; red bars at both ends of the urgent row only.
+        for row in &layout.rows {
+            assert!(cell_ink(&frame, row.leave.unwrap(), ACCENT).is_none());
+        }
+        let ends = |row: &RowBox| {
+            let red = |x: usize| {
+                (row.top as usize..(row.top + row.height) as usize)
+                    .any(|y| frame.pixels[y * WIDTH + x] == ACCENT)
+            };
+            (red(8), red(WIDTH - 9))
+        };
+        assert_eq!(ends(&layout.rows[0]), (true, true));
+        assert_eq!(ends(&layout.rows[1]), (false, false));
+        // A browser tinting rows itself gets no bars.
+        let (tinted, _) = render_layout(
+            Some(&data),
+            now,
+            Some(0),
+            (Language::De, Palette::Tricolor),
+            Options {
+                tinted: true,
+                ..Options::default()
+            },
+        );
+        assert!(!tinted.pixels.contains(&ACCENT));
     }
 
     #[test]
-    fn early_departures_show_in_red_with_a_minus() {
+    fn early_departures_show_in_black_with_a_minus() {
         let now: Time = "2026-12-12T14:00:00Z".parse().unwrap();
         let mut data = crate::refresh::sample(now, &[20, 30]);
         data.boards[0].walk_minutes = None;
@@ -1981,8 +2012,8 @@ mod tests {
                 height: r.height,
             }
         };
-        assert!(cell_ink(&frame, row(0), ACCENT).is_some(), "early is red");
-        assert!(cell_ink(&frame, row(1), ACCENT).is_none(), "on time is not");
+        assert!(cell_ink(&frame, row(0), BLACK).is_some(), "early shows");
+        assert!(!frame.pixels.contains(&ACCENT), "without red");
     }
 
     #[test]
@@ -2014,22 +2045,22 @@ mod tests {
                 Some(Gait::Hurry)
             ]
         );
-        // Animated: no outline, and the moving figures replace pictograms.
+        // Animated: the moving figures replace pictograms; the red bars stay
+        // unless the browser tints rows itself.
         let (moving, moving_layout) = draw(Options {
             animated: true,
             ..Options::default()
         });
         assert_eq!(moving_layout.rows, layout.rows);
-        let cell = layout.rows[3].leave.unwrap();
-        // cell_ink looks 4 pixels inside; the outline is on the edge.
-        let now_cell = Rect {
-            x: cell.x - 4.0,
-            y: cell.y - 4.0,
-            width: cell.width + 8.0,
-            height: cell.height + 8.0,
+        let urgent = &layout.rows[3];
+        let bar = Rect {
+            x: 0.0,
+            y: urgent.top,
+            width: LEFT,
+            height: urgent.height,
         };
-        assert!(cell_ink(&still, now_cell, ACCENT).is_some());
-        assert!(cell_ink(&moving, now_cell, ACCENT).is_none());
+        assert!(cell_ink(&still, bar, ACCENT).is_some());
+        assert!(cell_ink(&moving, bar, ACCENT).is_some());
         let icon = layout.rows[0].walker.unwrap().icon;
         assert!(cell_ink(&still, icon, BLACK).is_some());
         assert!(cell_ink(&moving, icon, BLACK).is_none());

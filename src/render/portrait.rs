@@ -195,7 +195,6 @@ fn departure(
     walking: bool,
     lang: Language,
 ) {
-    let text = |de, en| lang.pick(de, en);
     let middle = (top + height / 2.0).round();
     let first = (top + height * 0.34).round();
     let second = (top + height * 0.70).round();
@@ -261,33 +260,7 @@ fn departure(
     x += text_width(&planned, SMALL, true);
     let planned_end = x;
     x += 10.0;
-    let (status, style) = if row.cancelled {
-        (
-            text("Fällt aus", "Cancelled").to_owned(),
-            Text {
-                color: ACCENT,
-                ..bold(CAPTION)
-            },
-        )
-    } else if let Some(delay) = row.delay_minutes() {
-        if delay == 0 {
-            (text("pünktlich", "on time").to_owned(), regular(CAPTION))
-        } else {
-            let sign = if delay > 0 { '+' } else { '\u{2212}' };
-            (
-                format!("{sign}{} min", delay.unsigned_abs()),
-                Text {
-                    color: ACCENT,
-                    ..bold(CAPTION)
-                },
-            )
-        }
-    } else {
-        (
-            text("laut Plan", "as scheduled").to_owned(),
-            regular(CAPTION),
-        )
-    };
+    let (status, style) = status_text(row, lang, CAPTION, CAPTION);
     frame.text(
         &status,
         x,
@@ -306,12 +279,12 @@ fn departure(
         frame.stroke_path(
             segment(DESTINATION_X - 3.0, first, end + 3.0, first),
             CANCEL_STROKE - 1.0,
-            ACCENT,
+            BLACK,
         );
         frame.stroke_path(
             segment(planned_start - 3.0, second, planned_end + 3.0, second),
             CANCEL_STROKE - 1.0,
-            ACCENT,
+            BLACK,
         );
     }
 }
@@ -485,6 +458,9 @@ pub fn render_portrait(
                 ),
             );
         }
+        if placed.urgency.is_some() && !options.tinted {
+            urgent_bars(&mut frame, top, row_height, PORTRAIT_WIDTH, 6.0);
+        }
         layout.rows.push(placed);
     }
     if rows.is_empty() {
@@ -563,9 +539,10 @@ mod tests {
                 );
                 std::fs::write("/tmp/portrait.pgm", out).unwrap();
             }
-            // Nothing is drawn outside the margins.
+            // Nothing is drawn outside the margins but the red bars of
+            // urgent rows at both edges.
             let (left, top, right, bottom) = ink_bounds(&frame);
-            assert!(left >= 9 && right <= 391 && top >= 8 && bottom < height as usize - 4);
+            assert!(left >= 2 && right <= 398 && top >= 8 && bottom < height as usize - 4);
             // Leave cells with their figures.
             // A cancelled departure has none.
             assert_eq!(

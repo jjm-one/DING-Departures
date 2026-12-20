@@ -13,12 +13,13 @@ use crate::{
 /// Partial windows per refresh; each costs one refresh cycle of its own
 /// (about two seconds), so a minute's changes fit well within the minute.
 pub const MAX_WINDOWS: usize = 16;
-/// Rows of one partial window at most: large windows are split into
-/// strips, which the panel refreshes more reliably than one large area.
-pub const STRIP_ROWS: usize = 48;
+
 /// Changed areas looked for before they are split and the most important
 /// ones chosen.
 const SEARCH_WINDOWS: usize = 64;
+/// Rows of one partial window at most: large windows are split into
+/// strips, which the panel refreshes more reliably than one large area.
+pub const STRIP_ROWS: usize = 48;
 
 /// `region` shrunk to the bytes and rows that differ between `before` and
 /// `after`; `None` when nothing in it does.
@@ -160,9 +161,9 @@ pub struct Situation {
 ///   refresh that happens anyway, at most [`REMOVAL_GRACE`](super::REMOVAL_GRACE); so does red
 ///   that new data brings, at most [`DATA_GRACE`](super::DATA_GRACE).
 /// - Until a full refresh, new red is drawn black and red that goes away
-///   stays while the black around it updates (a late row reads "too late"
-///   inside its red outline). Once rows move, the whole departure list
-///   waits instead, so rows never mix old and new.
+///   stays while the black around it updates. Rows that move update too:
+///   only their red marks (the bars of urgent rows) stay behind until the
+///   full refresh.
 /// - A clean-up of ghosting waits for the next red change when one is
 ///   coming, so one full refresh does both.
 pub fn plan(shown: Option<&[u8]>, target: &[u8], situation: Situation) -> Step {
@@ -194,23 +195,22 @@ pub fn plan(shown: Option<&[u8]>, target: &[u8], situation: Situation) -> Step {
     {
         return Step::Full;
     }
+    // Red on the panel stays until a full refresh, with the byte it is in
+    // (partial windows go by whole bytes); everything black and white around
+    // it updates, moved rows included, so the content is always current and
+    // only the red marks lag. New red is drawn black until then.
     let width = resolution.width;
-    let deferred = |index: usize| {
-        let y = index / width;
-        match change.removed {
-            None => false,
-            Some((top, _)) if change.moved || top < list.top => y >= top.min(list.top),
-            // Only the red itself stays; the black content updates.
-            Some(_) => shown[index] == ACCENT && target[index] != ACCENT,
-        }
+    let stays = |index: usize| {
+        let byte = index - index % width % 8;
+        shown[byte..byte + 8].contains(&ACCENT)
     };
     let staged: Vec<u8> = shown
         .iter()
         .zip(target)
         .enumerate()
         .map(|(index, (&old, &new))| match () {
-            () if deferred(index) => old,
-            () if new == ACCENT && old != ACCENT => BLACK,
+            () if stays(index) => old,
+            () if new == ACCENT => BLACK,
             () => new,
         })
         .collect();
@@ -368,14 +368,15 @@ mod tests {
         assert_eq!(frame[350 * W + 700], BLACK, "other rows update");
         assert_eq!(frame[20 * W + 708], BLACK, "the clock too");
 
-        // When rows move, the whole list waits; the header still updates.
+        // When rows move, they update too; only the red stays behind.
         target[300 * W + 200] = BLACK;
         let Step::Partial { frame, .. } = plan(Some(&shown), &target, situation(false)) else {
-            panic!("expected a partial refresh of the header");
+            panic!("expected a partial refresh");
         };
-        assert_eq!(frame[350 * W + 700], WHITE);
-        assert_eq!(frame[300 * W + 200], WHITE);
+        assert_eq!(frame[350 * W + 700], BLACK);
+        assert_eq!(frame[300 * W + 200], BLACK);
         assert_eq!(frame[20 * W + 708], BLACK);
+        assert_eq!(frame[240 * W + 670], ACCENT);
     }
 
     #[test]

@@ -14,8 +14,9 @@ use crate::{
 /// changed with a black-and-white partial refresh while red or grey
 /// elsewhere stays untouched. Nearby changes share a window, and windows are
 /// merged wherever that stays clear of accent ink, since each costs one
-/// refresh cycle. `None` when a change touches accent ink or more than
-/// `limit` windows would be needed; empty when nothing changed.
+/// refresh cycle; changes with red between them stay apart. `None` when a
+/// changed byte holds accent ink or more than `limit` windows would be
+/// needed; empty when nothing changed.
 pub fn windows(
     before: &[u8],
     after: &[u8],
@@ -54,12 +55,22 @@ pub fn windows(
             }
         }
         active.retain(|&index| boxes[index][3] + GAP >= y);
+        // Whether a box up to this row holds no accent ink.
+        let clean_so_far = |[left, top, right, bottom]: [usize; 4]| {
+            accent[bottom * stride + right] + accent[top * stride + left]
+                == accent[top * stride + right] + accent[bottom * stride + left]
+        };
         for (left, right) in runs {
             let mut merged = [left, y, right, y + 1];
             let mut keep = Vec::with_capacity(active.len() + 1);
             for &index in &active {
                 let other = boxes[index];
-                if other[0] <= right + 1 && left <= other[2] + 1 {
+                // Changes join only where the joint box stays clear of red,
+                // so red between two lines of changes splits them.
+                if other[0] <= right + 1
+                    && left <= other[2] + 1
+                    && clean_so_far(union(merged, other))
+                {
                     merged = union(merged, other);
                     boxes[index] = [0; 4];
                 } else {

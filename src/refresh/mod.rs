@@ -284,13 +284,18 @@ mod tests {
                 false,
             )
         };
-        // Leaving at 14:04: at 14:01 the red outline ("2 min") appears: time.
+        // Leaving at 14:04: at 14:01 the red bars ("2 min") appear: time.
         let later = now + chrono::TimeDelta::minutes(1);
         assert_eq!(sources(&frame(&snapshot, later), later), (true, false));
-        // New data at 14:00 delays it by three minutes: a red delay, data.
+        // New data at 14:00 says it comes three minutes early: leave within
+        // a minute, red bars now, from the data.
+        let mut early = snapshot.clone();
+        early.boards[0].departures[0].predicted_at = Some(now + chrono::TimeDelta::minutes(6));
+        assert_eq!(sources(&frame(&early, now), now), (false, true));
+        // A delay alone brings no red: it is black.
         let mut delayed = snapshot.clone();
         delayed.boards[0].departures[0].predicted_at = Some(now + chrono::TimeDelta::minutes(12));
-        assert_eq!(sources(&frame(&delayed, now), now), (false, true));
+        assert_eq!(sources(&frame(&delayed, now), now), (false, false));
         // Nothing new: nothing urgent.
         assert_eq!(sources(&frame(&snapshot, now), now), (false, false));
     }
