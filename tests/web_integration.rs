@@ -469,7 +469,8 @@ fn diagnostics_buttons_leave_requests_for_the_panel() {
         "last_error": null, "supports_partial": true, "last_busy_ms": 3,
         "next_refresh_at": now + chrono::TimeDelta::seconds(40), "partial_mode": "previous",
         "events": [{"at": now, "kind": "partial", "ms": 1_600, "busy_ms": 3, "windows": 2,
-            "pixels": 9_600, "manual": false, "station": "Ulm Ehinger Tor", "error": null}]
+            "pixels": 9_600, "manual": false, "station": "Ulm Ehinger Tor", "error": null,
+            "cycle": "shared", "windows_busy_ms": [1, 2]}]
     });
     fs::write(server.directory.join("status.json"), status.to_string()).unwrap();
     let command = server.directory.join("command.json");
@@ -487,7 +488,7 @@ fn diagnostics_buttons_leave_requests_for_the_panel() {
     // the site's referrer policy.
     let answer = post(
         "Origin: null\r\n",
-        &format!("{}&mode=white", form("partial-card")),
+        &format!("{}&mode=white&cycle=shared", form("partial-card")),
     );
     assert!(answer.starts_with("HTTP/1.1 303"), "{answer}");
     assert!(answer.contains("/debug?sent=partial-card"), "{answer}");
@@ -495,6 +496,7 @@ fn diagnostics_buttons_leave_requests_for_the_panel() {
     let request: serde_json::Value = serde_json::from_slice(&fs::read(&command).unwrap()).unwrap();
     assert_eq!(request["action"], "partial-card");
     assert_eq!(request["mode"], "white");
+    assert_eq!(request["cycle"], "shared");
     let origin = format!(
         "Origin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\n",
         server.port
@@ -515,6 +517,9 @@ fn diagnostics_buttons_leave_requests_for_the_panel() {
         "value=\"partial-replay\"",
         "value=\"clear\"",
         "name=\"mode\"",
+        "name=\"cycle\"",
+        "3 ms (1 / 2)",
+        "partial · shared",
         "Planned refreshes",
         "class=\"countdown\"",
         "/debug.js",

@@ -61,6 +61,26 @@ fn poll_seconds(rows: &[Departure], now: Time, walk: Option<u16>) -> u64 {
     due as u64
 }
 
+/// Seconds of a minute at which DING is asked, so the panel, which draws
+/// each minute from ten seconds before it, has answers at most some 20
+/// seconds old (and, every 30 seconds, from :10 too).
+const PHASE: i64 = 40;
+
+/// `interval` moved to the last [`PHASE`] mark before it ends (marks every
+/// 30 seconds below a minute, else every minute), or the next one where
+/// that would halve it: so between half the interval and half a period
+/// more.
+fn aligned(now: Time, interval: u64) -> u64 {
+    let period: i64 = if interval < 60 { 30 } else { 60 };
+    let phase = PHASE.rem_euclid(period);
+    let target = now.timestamp() + interval as i64;
+    let mut mark = (target - phase).div_euclid(period) * period + phase;
+    if mark - now.timestamp() < (interval as i64 + 1) / 2 {
+        mark += period;
+    }
+    (mark - now.timestamp()) as u64
+}
+
 /// Builds a station board from the cached timetable or an unavailable status.
 fn offline(
     station: &Station,
@@ -403,7 +423,7 @@ fn main() -> Result<()> {
                     } else {
                         &live.departures
                     };
-                    interval = poll_seconds(rows, now, walk);
+                    interval = aligned(Utc::now(), poll_seconds(rows, now, walk));
                     pull.succeeded_at = Some(now);
                     pull.successes += 1;
                     pull.consecutive_failures = 0;
@@ -493,6 +513,31 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_land_shortly_before_the_panel_draws() {
+        let at = |text: &str| -> Time { text.parse().unwrap() };
+        let into = |now: Time, seconds: u64| (now.timestamp() + seconds as i64).rem_euclid(60);
+        for now in [
+            "2026-12-17T16:20:05Z",
+            "2026-12-17T16:20:39Z",
+            "2026-12-17T16:20:41Z",
+        ] {
+            let now = at(now);
+            // A minute: about a minute later, at :40.
+            let minute = aligned(now, 60);
+            assert!((30..=90).contains(&minute), "{minute}");
+            assert_eq!(into(now, minute), 40);
+            // Every 30 seconds: at :10 or :40.
+            let half = aligned(now, 30);
+            assert!((15..=45).contains(&half), "{half}");
+            assert_eq!(into(now, half) % 30, 10);
+            // Five minutes: at :40, within the last minute.
+            let five = aligned(now, 300);
+            assert!((150..=330).contains(&five), "{five}");
+            assert_eq!(into(now, five), 40);
+        }
+    }
     #[test]
     fn adaptive_polling_uses_leave_by_when_enabled() {
         let now = Utc::now();

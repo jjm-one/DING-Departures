@@ -162,6 +162,34 @@ impl PartialMode {
     }
 }
 
+/// How partial windows share the controller (`EPD_PARTIAL_CYCLE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PartialCycle {
+    /// A reset and the partial set-up before every window: slower, but each
+    /// window as in Waveshare's examples.
+    #[default]
+    Window,
+    /// One set-up for all windows of a refresh: about 0.6 s less per window.
+    Shared,
+}
+
+impl PartialCycle {
+    /// The name in `EPD_PARTIAL_CYCLE` and on the diagnostics page.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::Shared => "shared",
+        }
+    }
+
+    /// Parses [`Self::name`].
+    pub fn parse(name: &str) -> Option<Self> {
+        [Self::Window, Self::Shared]
+            .into_iter()
+            .find(|cycle| cycle.name() == name.trim())
+    }
+}
+
 /// A byte-aligned window of the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {

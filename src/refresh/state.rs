@@ -48,6 +48,18 @@ impl Setup {
             },
         }
     }
+
+    /// Seconds between refreshes of `board` at `now`: with partial refresh
+    /// a fixed minute, so the clock, the departure times and the leave
+    /// times are always current; without it the pace of the departures
+    /// (one, 2:30 or five minutes), at least `minimum`.
+    pub fn interval(self, board: &crate::model::Board, now: Time) -> u64 {
+        if self.partial {
+            self.minimum.max(60)
+        } else {
+            pace(board, now).max(self.minimum)
+        }
+    }
 }
 
 /// Time from `since` to `now`; zero if `since` lies ahead.
@@ -147,7 +159,7 @@ impl Planner {
             });
         let snapshot = kept.as_ref().unwrap_or(&actual);
         let draw = |view: usize, page: u64, at: Time| {
-            board_frame(snapshot, view, page, at, resolution, palette)
+            board_frame(snapshot, view, page, at, resolution, palette, setup.partial)
         };
         let (mut view, mut page) = (self.station % boards, self.page);
         let mut target = draw(view, page, now);
@@ -227,13 +239,23 @@ impl Planner {
         let removal_overdue = self
             .red_left
             .is_some_and(|since| elapsed(since, now) >= REMOVAL_GRACE);
-        let (time_urgent, data_urgent) = self
-            .basis
-            .as_ref()
-            .filter(|_| !rotate)
-            .map_or((false, false), |basis| {
-                red_sources(basis, &target, view, page, now, resolution, palette, list)
-            });
+        let (time_urgent, data_urgent) =
+            self.basis
+                .as_ref()
+                .filter(|_| !rotate)
+                .map_or((false, false), |basis| {
+                    red_sources(
+                        basis,
+                        &target,
+                        view,
+                        page,
+                        now,
+                        resolution,
+                        palette,
+                        list,
+                        setup.partial,
+                    )
+                });
         let data_due = self
             .data_red
             .is_some_and(|since| elapsed(since, now) >= DATA_GRACE);
@@ -274,7 +296,15 @@ impl Planner {
             snapshot
         };
         if step == Step::Full && kept.is_some() {
-            target = board_frame(snapshot, view, page, now, resolution, palette);
+            target = board_frame(
+                snapshot,
+                view,
+                page,
+                now,
+                resolution,
+                palette,
+                setup.partial,
+            );
         }
         let decision = |step| Decision {
             step,
@@ -291,7 +321,7 @@ impl Planner {
             if !drop.is_empty() {
                 let data = without(snapshot, &drop);
                 return Decision {
-                    target: board_frame(&data, view, page, now, resolution, palette),
+                    target: board_frame(&data, view, page, now, resolution, palette, setup.partial),
                     data,
                     drop,
                     ..decision(step)
@@ -458,7 +488,7 @@ impl Planner {
         now: Time,
     ) -> Time {
         let board = &shown.boards[view];
-        let interval = pace(board, now).max(setup.minimum);
+        let interval = setup.interval(board, now);
         let mut wait = next_slot(now, started, interval);
         if let (Some(seconds), Some(last), true) = (
             shown.panel.switch_seconds,
@@ -519,7 +549,19 @@ mod tests {
 
     #[test]
     fn the_next_wake_follows_the_pace() {
-        let setup = Setup::new(Model::ColorV2);
+        // With partial refresh: every minute, whatever the departures.
+        let partial = Setup::new(Model::ColorV2);
+        let now: Time = "2026-12-12T14:00:01Z".parse().unwrap();
+        let calm = sample(now, &[45]);
+        let wake =
+            Planner::default().next_wake(partial, &calm, 0, now, now + TimeDelta::seconds(20));
+        assert_eq!(wake, now + TimeDelta::minutes(1));
+        // Without it, the pace of the departures.
+        let setup = Setup {
+            partial: false,
+            minimum: 60,
+            ..partial
+        };
         let now: Time = "2026-12-12T14:00:01Z".parse().unwrap();
         let planner = Planner::default();
         // Leaving in 5 minutes: the next minute.

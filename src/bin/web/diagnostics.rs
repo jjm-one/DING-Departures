@@ -165,6 +165,9 @@ pub async fn command(
         mode: field("mode")
             .and_then(ding_departures::panel::PartialMode::parse)
             .map(|mode| mode.name().to_owned()),
+        cycle: field("cycle")
+            .and_then(ding_departures::panel::PartialCycle::parse)
+            .map(|cycle| cycle.name().to_owned()),
     };
     if let Err(error) = ding_departures::storage::write_json(&path, &command) {
         eprintln!("Panel request {}: {error:#}", path.display());
@@ -175,13 +178,17 @@ pub async fn command(
             .into_response();
     }
     let location = format!(
-        "/debug?sent={}&at={}{}#panel",
+        "/debug?sent={}&at={}{}{}#panel",
         action.name(),
         Utc::now().timestamp(),
         command
             .mode
             .as_ref()
-            .map_or(String::new(), |mode| format!("&mode={mode}"))
+            .map_or(String::new(), |mode| format!("&mode={mode}")),
+        command
+            .cycle
+            .as_ref()
+            .map_or(String::new(), |cycle| format!("&cycle={cycle}"))
     );
     (
         StatusCode::SEE_OTHER,
@@ -617,7 +624,7 @@ fn panel_controls(
     status: &PanelStatus,
     token: &str,
     sent: Option<&str>,
-    mode: Option<&str>,
+    (mode, cycle): (Option<&str>, Option<&str>),
 ) {
     let t = |de, en| words.t(de, en);
     let rest = status.full_allowed_at.filter(|at| *at > words.now);
@@ -729,9 +736,42 @@ fn panel_controls(
             )
         })
         .collect::<String>();
+        let current_cycle = cycle
+            .or(status.partial_cycle.as_deref())
+            .unwrap_or("window");
+        let cycles = [
+            (
+                "window",
+                t(
+                    "Einrichtung je Streifen (Standard)",
+                    "set-up per strip (default)",
+                ),
+            ),
+            (
+                "shared",
+                t(
+                    "eine Einrichtung für alle (schneller)",
+                    "one set-up for all (faster)",
+                ),
+            ),
+        ]
+        .iter()
+        .map(|(value, label)| {
+            format!(
+                "<option value=\"{value}\"{}>{}</option>",
+                if *value == current_cycle {
+                    " selected"
+                } else {
+                    ""
+                },
+                escape(label)
+            )
+        })
+        .collect::<String>();
         let select = format!(
-            "<label class=\"panel-mode\">{} <select name=\"mode\">{options}</select></label>",
-            escape(t("Datenvariante", "Data variant"))
+            "<label class=\"panel-mode\">{} <select name=\"mode\">{options}</select></label><label class=\"panel-mode\">{} <select name=\"cycle\">{cycles}</select></label>",
+            escape(t("Datenvariante", "Data variant")),
+            escape(t("Ablauf", "Cycle"))
         );
         group(
             html,
@@ -784,8 +824,8 @@ fn panel_controls(
     html.push_str(&format!(
         "</form><p class=\"panel-hint\">{}</p></section>",
         escape(t(
-            "Die Anzeige übernimmt Anfragen innerhalb einer Sekunde; das Ergebnis steht unter „Letzte Vorgänge“. Zwischen vollen Aktualisierungen braucht das Panel 3 Minuten Ruhe, zwischen zwei Tests 20 Sekunden. Zeigt eine Testvariante sichtbar Wirkung, die Standardvariante aber nicht, EPD_PARTIAL_MODE auf diese Variante setzen.",
-            "The panel picks requests up within a second; the result appears under “Recent panel activity”. The panel needs 3 minutes of rest between full refreshes and 20 seconds between tests. If a test variant visibly works and the default does not, set EPD_PARTIAL_MODE to that variant.",
+            "Die Anzeige übernimmt Anfragen innerhalb einer Sekunde; das Ergebnis steht unter „Letzte Vorgänge“. Zwischen vollen Aktualisierungen braucht das Panel 3 Minuten Ruhe, zwischen zwei Tests 20 Sekunden. Zeigt eine Testvariante sichtbar Wirkung, die Standardvariante aber nicht, EPD_PARTIAL_MODE auf diese Variante setzen; klappt „eine Einrichtung für alle“ zuverlässig, EPD_PARTIAL_CYCLE=shared setzen.",
+            "The panel picks requests up within a second; the result appears under “Recent panel activity”. The panel needs 3 minutes of rest between full refreshes and 20 seconds between tests. If a test variant visibly works and the default does not, set EPD_PARTIAL_MODE to that variant; if “one set-up for all” works reliably, set EPD_PARTIAL_CYCLE=shared.",
         ))
     ));
 }
@@ -809,6 +849,9 @@ fn panel_events(html: &mut String, words: &Words, status: &PanelStatus) {
         let mut kind = words.refresh_kind(&event.kind);
         if let Some(mode) = event.mode.as_deref().filter(|mode| *mode != "previous") {
             kind.push_str(&format!(" · {mode}"));
+        }
+        if let Some(cycle) = event.cycle.as_deref().filter(|cycle| *cycle != "window") {
+            kind.push_str(&format!(" · {cycle}"));
         }
         if event.manual {
             kind.push_str(t(" (manuell)", " (manual)"));
@@ -836,7 +879,18 @@ fn panel_events(html: &mut String, words: &Words, status: &PanelStatus) {
                 "{} s",
                 words.number(ms as f64 / 1000.0, 1)
             )),
-            event.busy_ms.map_or("—".into(), |ms| format!("{ms} ms")),
+            match (event.busy_ms, event.windows_busy_ms.as_slice()) {
+                (Some(ms), []) => format!("{ms} ms"),
+                (Some(ms), strips) => format!(
+                    "{ms} ms ({})",
+                    strips
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                ),
+                (None, _) => "—".into(),
+            },
             escape(&windows),
             escape(&note),
         ));
@@ -894,6 +948,7 @@ pub struct Sent {
     sent: Option<String>,
     at: Option<i64>,
     mode: Option<String>,
+    cycle: Option<String>,
 }
 
 pub async fn page(
@@ -1180,13 +1235,18 @@ pub async fn page(
             .and_then(ding_departures::panel::PartialMode::parse)
             .map(|mode| mode.name());
         panel_timers(&mut html, &words, status);
+        let cycle = sent
+            .cycle
+            .as_deref()
+            .and_then(ding_departures::panel::PartialCycle::parse)
+            .map(|cycle| cycle.name());
         panel_controls(
             &mut html,
             &words,
             status,
             &web.command_token,
             confirmed,
-            mode,
+            (mode, cycle),
         );
         panel_events(&mut html, &words, status);
     }

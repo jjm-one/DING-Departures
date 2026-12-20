@@ -3,7 +3,7 @@
 
 //! The panel driver over Linux SPI and GPIO.
 
-use super::{LARGE, Model, PartialMode, Region};
+use super::{LARGE, Model, PartialCycle, PartialMode, Region};
 use crate::render::{ACCENT, BLACK, Resolution, WHITE};
 use anyhow::{Context, Result, bail, ensure};
 use gpiocdev::{Request, line::Value};
@@ -230,6 +230,10 @@ pub struct Driver<I> {
     model: Model,
     /// How partial refreshes send their data.
     pub partial_mode: PartialMode,
+    /// Whether partial windows share one set-up.
+    pub partial_cycle: PartialCycle,
+    /// BUSY time of each partial window of the last draw, in milliseconds.
+    windows_busy: Vec<u64>,
     /// Time the controller reported BUSY after refresh commands in the
     /// last [`Driver::draw`].
     busy: Duration,
@@ -241,6 +245,8 @@ impl<I: Interface> Driver<I> {
             io,
             model,
             partial_mode: PartialMode::default(),
+            partial_cycle: PartialCycle::default(),
+            windows_busy: Vec::new(),
             busy: Duration::ZERO,
         }
     }
@@ -249,6 +255,11 @@ impl<I: Interface> Driver<I> {
     /// milliseconds: a refresh that takes (almost) none did not happen.
     pub fn busy_ms(&self) -> u64 {
         self.busy.as_millis() as u64
+    }
+
+    /// BUSY time of each window of the last partial draw, in milliseconds.
+    pub fn windows_busy_ms(&self) -> &[u64] {
+        &self.windows_busy
     }
 
     fn command(&mut self, command: u8, data: &[u8]) -> Result<()> {
@@ -270,7 +281,8 @@ impl<I: Interface> Driver<I> {
             }
             if self.io.ready()? {
                 let busy = started.elapsed();
-                self.io.delay(200);
+                // Waveshare's C drivers settle for 20 ms (Python: 200).
+                self.io.delay(20);
                 return Ok(busy);
             }
             if Instant::now() >= until {
@@ -299,7 +311,8 @@ impl<I: Interface> Driver<I> {
 
     fn update(&mut self) -> Result<()> {
         self.command(0x12, &[])?;
-        self.io.delay(100);
+        // BUSY rises within milliseconds; the C drivers wait 10 ms.
+        self.io.delay(20);
         let busy = self.wait()?;
         self.busy += busy;
         Ok(())
@@ -475,14 +488,26 @@ impl<I: Interface> Driver<I> {
     /// image does not survive deep sleep, so the previous image goes to
     /// 0x10 for every window: pixels turning white are driven too, not only
     /// those turning black.
+    ///
+    /// Each window gets a cycle of its own, as in Waveshare's examples (one
+    /// window per set-up): a reset and the partial set-up, then the window.
+    /// Single windows proved reliable on the (B) V2; the panel sleeps only
+    /// after the last.
     fn partial_v2(&mut self, pixels: &[u8], partial: Partial) -> Result<()> {
-        self.command(0x00, &[0x1f])?;
-        self.power_on()?;
-        self.command(0xe0, &[0x02])?;
-        self.command(0xe5, &[0x6e])?;
-        self.command(0x50, &[0xa9, 0x07])?;
         let black = |p| p == BLACK;
-        for &region in partial.regions {
+        for (index, &region) in partial.regions.iter().enumerate() {
+            let set_up = index == 0 || self.partial_cycle == PartialCycle::Window;
+            if index > 0 && set_up {
+                self.reset()?;
+            }
+            if set_up {
+                self.command(0x00, &[0x1f])?;
+                self.power_on()?;
+                self.command(0xe0, &[0x02])?;
+                self.command(0xe5, &[0x6e])?;
+                self.command(0x50, &[0xa9, 0x07])?;
+            }
+            let before = self.busy;
             self.window(region)?;
             let (old, new) = match self.partial_mode {
                 PartialMode::Previous => (
@@ -501,6 +526,8 @@ impl<I: Interface> Driver<I> {
             self.command(0x10, &old)?;
             self.command(0x13, &new)?;
             self.update()?;
+            self.windows_busy
+                .push((self.busy - before).as_millis() as u64);
             // Partial mode off, as Waveshare's (B) V2 driver ends a window.
             self.command(0x92, &[])?;
         }
@@ -542,6 +569,7 @@ impl<I: Interface> Driver<I> {
             );
         }
         self.busy = Duration::ZERO;
+        self.windows_busy.clear();
         let grey = self.model == Model::MonoV2 && pixels.contains(&ACCENT);
         let outcome = self
             .reset()
@@ -829,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn several_windows_share_one_wake_up() {
+    fn each_window_gets_a_cycle_of_its_own() {
         let model = Model::ColorV2;
         let old = blank(model);
         let mut new = old.clone();
@@ -850,6 +878,21 @@ mod tests {
         let io = &driver.io;
         let count = |command: u8| {
             io.0.iter()
+                .filter(|e| **e == (false, vec![command]))
+                .count()
+        };
+        assert_eq!((count(0x90), count(0x12), count(0x04)), (2, 2, 2));
+        assert_eq!((count(0x92), count(0x07)), (2, 1));
+        assert_eq!(driver.windows_busy_ms().len(), 2);
+        // Shared: one set-up for both windows.
+        let mut shared = Driver::new(Recording::default(), model);
+        shared.partial_cycle = PartialCycle::Shared;
+        shared.draw(&new, Refresh::Partial(partial)).unwrap();
+        let count = |command: u8| {
+            shared
+                .io
+                .0
+                .iter()
                 .filter(|e| **e == (false, vec![command]))
                 .count()
         };

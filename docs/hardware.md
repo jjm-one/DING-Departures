@@ -39,7 +39,9 @@ Automatic full refreshes are spaced by at least 180 seconds. On V2 panels, the c
 
 ### Refresh pace
 
-The panel derives its pace from when a passenger needs to leave. It refreshes every minute within 15 minutes of leaving, every two and a half minutes within 25 minutes, and otherwise every five minutes. At slower rates it checks for data changes between refreshes.
+With partial refresh, the panel refreshes on a fixed schedule: every minute, so the clock, departure times and leave times are always current. It draws and plans the coming minute in the ten seconds before it and starts the refresh on the minute. The collector asks DING at 40 seconds past the minute (and at 10 seconds when it asks every half minute), so the panel draws answers at most about 20 seconds old. Changed areas go to the panel as strips of at most 48 rows, each only as wide and tall as its changes, up to 16 per minute, top first: the clock and the next departures before later rows; anything left follows the next minute. Each strip gets a controller cycle of its own. Full refreshes keep at least three minutes apart.
+
+Without partial refresh, the panel derives its pace from when a passenger needs to leave: every minute within 15 minutes of leaving (at least every three minutes, the panel's rest), every two and a half minutes within 25 minutes, and otherwise every five minutes. At slower rates it checks for data changes between refreshes and hides the clock.
 
 ### Partial refresh and red ink
 
@@ -47,7 +49,7 @@ Partial refresh changes black and white pixels in small windows clear of red. Re
 
 | Refresh decision           | Rule                                                                                                                                          |
 | -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Partial windows            | Use up to six windows per refresh and keep them clear of visible red ink.                                                                     |
+| Partial windows            | Use strips of at most 48 rows, up to 16 per refresh, top first, each in its own controller cycle, and keep them clear of visible red ink.     |
 | Red additions and movement | Wait for a full refresh. A new red mark can appear in black while the panel waits.                                                            |
 | Red removal                | Wait up to ten minutes when a mark goes away. Data-driven changes such as delays or cancellations allow up to five minutes.                   |
 | Cleanup                    | Plan cleanup after ten partial refreshes or an hour and combine it with a scheduled full refresh when possible.                               |
@@ -68,6 +70,8 @@ The board writes requests to the `panel-requests` volume; the panel service only
 ### Partial refresh variants
 
 Waveshare's C and Python drivers send partial data differently. `EPD_PARTIAL_MODE` chooses how: `previous` (default) sends the previous image as old data, 1 for white; `white` sends all-white old data like the C driver; `inverted` sends all-`0xFF` old data and 1 for black like the Python driver. The partial tests take a variant from the page, so each can be tried before changing the setting.
+
+`EPD_PARTIAL_CYCLE` chooses how strips share the controller: `window` (default) resets it and repeats the partial set-up before every strip; `shared` sets it up once per refresh, about 0.6 seconds faster per strip. The partial tests take a cycle from the page too; the activity table shows each strip's BUSY time, so a strip that did not refresh stands out.
 
 If no variant changes the panel, use `EPD_REFRESH=full`: the panel then refreshes fully, at most every three minutes.
 

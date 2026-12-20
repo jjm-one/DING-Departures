@@ -15,10 +15,10 @@ use ding_departures::{
     config::clock_ready,
     health::{self, PanelAction, PanelCommand, PanelEvent, PanelStatus},
     model::{Snapshot, Time},
-    panel::{Driver, LinuxIo, Model, Partial, PartialMode, Pins, Refresh, Region},
+    panel::{Driver, LinuxIo, Model, Partial, PartialCycle, PartialMode, Pins, Refresh, Region},
     refresh::{
         CLEAN_INTERVAL, MAX_WINDOWS, Planner, Setup, Step, content, simulate,
-        timing::{FULL_MINIMUM, PARTIAL_MINIMUM, pace, poll_seconds},
+        timing::{FULL_MINIMUM, PARTIAL_MINIMUM, poll_seconds},
         windows,
     },
     render::{BLACK, Resolution, WHITE},
@@ -58,6 +58,8 @@ struct Config {
     status: PathBuf,
     /// How partial refreshes send their data (`EPD_PARTIAL_MODE`).
     partial_mode: PartialMode,
+    /// Whether partial windows share a set-up (`EPD_PARTIAL_CYCLE`).
+    partial_cycle: PartialCycle,
 }
 
 impl Config {
@@ -80,6 +82,12 @@ impl Config {
                 let mode = value("EPD_PARTIAL_MODE", "previous");
                 PartialMode::parse(&mode).with_context(|| {
                     format!("EPD_PARTIAL_MODE must be previous, white or inverted, not {mode:?}")
+                })?
+            },
+            partial_cycle: {
+                let cycle = value("EPD_PARTIAL_CYCLE", "window");
+                PartialCycle::parse(&cycle).with_context(|| {
+                    format!("EPD_PARTIAL_CYCLE must be window or shared, not {cycle:?}")
                 })?
             },
         })
@@ -187,7 +195,9 @@ fn main() -> Result<()> {
         .map(|command| command.requested_at);
     watch_for_commands(command_path.clone());
     display.partial_mode = config.partial_mode;
+    display.partial_cycle = config.partial_cycle;
     status.partial_mode = Some(config.partial_mode.name().into());
+    status.partial_cycle = Some(config.partial_cycle.name().into());
     let plans: Arc<Mutex<Option<Planned>>> = Arc::default();
     let mut last_partial: Option<LastPartial> = None;
     let mut panel = Planner::default();
@@ -240,11 +250,16 @@ fn main() -> Result<()> {
                 PanelAction::PartialTest
                 | PanelAction::PartialCard
                 | PanelAction::PartialReplay => {
-                    let default_mode = display.partial_mode;
+                    let (default_mode, default_cycle) =
+                        (display.partial_mode, display.partial_cycle);
                     if let Some(mode) = command.mode.as_deref().and_then(PartialMode::parse) {
                         display.partial_mode = mode;
                     }
+                    if let Some(cycle) = command.cycle.as_deref().and_then(PartialCycle::parse) {
+                        display.partial_cycle = cycle;
+                    }
                     event.mode = Some(display.partial_mode.name().into());
+                    event.cycle = Some(display.partial_cycle.name().into());
                     let test = if !config.model.partial() {
                         Err(anyhow::anyhow!(
                             "{} has no partial refresh",
@@ -270,12 +285,14 @@ fn main() -> Result<()> {
                         }
                     };
                     display.partial_mode = default_mode;
+                    display.partial_cycle = default_cycle;
                     match test {
                         Ok(report) => {
                             event.ms = Some(report.ms);
                             event.busy_ms = Some(report.busy_ms);
                             event.windows = Some(report.windows);
                             event.pixels = Some(report.pixels);
+                            event.windows_busy_ms = report.windows_busy;
                             status.partial_refreshes += 2;
                             status.partials_since_full += 2;
                             status.last_kind = Some(command.action.name().into());
@@ -341,12 +358,23 @@ fn main() -> Result<()> {
             }
             status.palette = Some(palette);
         }
-        let decision = panel.decide(&snapshot, Utc::now(), palette, config.setup());
+        // Every minute: the board for the coming minute is drawn and planned
+        // in the seconds before it, and shown from its first second.
+        let at = if config.partial {
+            ahead(Utc::now())
+        } else {
+            Utc::now()
+        };
+        let decision = panel.decide(&snapshot, at, palette, config.setup());
         if decision.step == Step::Wait {
             if decision.target.is_empty() {
                 status.unchanged += 1;
             }
-            let seconds = poll_seconds(Utc::now());
+            let seconds = if config.partial {
+                prepare_in(Utc::now(), poll_seconds(Utc::now()))
+            } else {
+                poll_seconds(Utc::now())
+            };
             status.next_refresh_at = Some(
                 panel
                     .forced()
@@ -360,9 +388,10 @@ fn main() -> Result<()> {
         let manual = decision.step == Step::Full && panel.forced();
         let clean = match forced_clean.filter(|_| manual) {
             Some(clean) => clean || !config.model.fast(),
-            None => panel.clean(config.model, Utc::now()),
+            None => panel.clean(config.model, at),
         };
-        let started_at = Utc::now();
+        wait_until(&stop, at);
+        let started_at = Utc::now().max(at);
         let started = Instant::now();
         storage::write_json(
             &config.state,
@@ -399,6 +428,8 @@ fn main() -> Result<()> {
             windows,
             pixels,
             mode: None,
+            cycle: None,
+            windows_busy_ms: Vec::new(),
             manual,
             station: decision
                 .data
@@ -431,6 +462,8 @@ fn main() -> Result<()> {
             });
         }
         event.mode = (!full).then(|| display.partial_mode.name().into());
+        event.cycle = (!full).then(|| display.partial_cycle.name().into());
+        event.windows_busy_ms = display.windows_busy_ms().to_vec();
         let view = decision.view;
         let shown = decision.data.clone();
         let described = panel.record(decision, started_at, clean);
@@ -477,11 +510,47 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Seconds before a minute in which its board is drawn and planned, so the
+/// refresh starts on the minute.
+const PREPARE: i64 = 10;
+
+/// The time to draw the board for: the coming minute in the last
+/// [`PREPARE`] seconds before it, otherwise `now`.
+fn ahead(now: Time) -> Time {
+    let into_minute = now.timestamp().rem_euclid(60);
+    if into_minute >= 60 - PREPARE {
+        Time::from_timestamp(now.timestamp() - into_minute + 60, 0).unwrap_or(now)
+    } else {
+        now
+    }
+}
+
+/// `seconds` until a refresh slot (one second into a minute), brought
+/// forward so the board is prepared [`PREPARE`] seconds before the minute.
+fn prepare_in(now: Time, seconds: u64) -> u64 {
+    let slot = now.timestamp() + seconds as i64;
+    let minute = slot - slot.rem_euclid(60);
+    (minute - PREPARE - now.timestamp()).max(0) as u64
+}
+
+/// Sleeps until `at` (a prepared minute), at most [`PREPARE`] seconds.
+fn wait_until(stop: &AtomicBool, at: Time) {
+    let left = (at - Utc::now())
+        .num_milliseconds()
+        .clamp(0, PREPARE * 1000);
+    let until = Instant::now() + Duration::from_millis(left as u64);
+    while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(20).min(until - Instant::now()));
+    }
+}
+
 /// Least time between two partial tests.
 const TEST_REST: Duration = Duration::from_secs(20);
 
 /// What a partial test did.
 struct TestReport {
+    /// BUSY of each window, showing then restoring.
+    windows_busy: Vec<u64>,
     windows: usize,
     pixels: usize,
     ms: u64,
@@ -515,6 +584,7 @@ fn show_and_restore(
         }),
     )?;
     let mut busy = display.busy_ms();
+    let mut windows_busy = display.windows_busy_ms().to_vec();
     pause(stop, hold);
     display.draw(
         shown,
@@ -524,7 +594,9 @@ fn show_and_restore(
         }),
     )?;
     busy += display.busy_ms();
+    windows_busy.extend_from_slice(display.windows_busy_ms());
     Ok(TestReport {
+        windows_busy,
         windows: regions.len(),
         pixels: regions.iter().map(|region| region.pixels()).sum(),
         ms: started.elapsed().as_millis() as u64,
@@ -748,8 +820,12 @@ fn wait_for_next(
 ) {
     let board = &snapshot.boards[view];
     let now = Utc::now();
-    let interval = pace(board, now).max(config.minimum);
+    let interval = config.setup().interval(board, now);
     let wait = (wake - now).num_seconds().max(0) as u64;
+    if config.partial {
+        pause(stop, prepare_in(now, wait));
+        return;
+    }
     if interval <= 60 {
         pause(stop, wait);
         return;
@@ -764,7 +840,7 @@ fn wait_for_next(
                 .iter()
                 .find(|candidate| candidate.id == board.id)
                 .is_some_and(|board| {
-                    pace(board, now).max(config.minimum) < interval || content(board, now) != shown
+                    config.setup().interval(board, now) < interval || content(board, now) != shown
                 })
         })
     });
@@ -888,6 +964,29 @@ fn pause(stop: &AtomicBool, seconds: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minutes_are_prepared_ahead_and_drawn_on_the_minute() {
+        let at = |text: &str| -> Time { text.parse().unwrap() };
+        // In the last ten seconds: the coming minute.
+        assert_eq!(
+            ahead(at("2026-12-17T16:20:50Z")),
+            at("2026-12-17T16:21:00Z")
+        );
+        assert_eq!(
+            ahead(at("2026-12-17T16:20:59Z")),
+            at("2026-12-17T16:21:00Z")
+        );
+        // Otherwise now (a late start, a request from the page).
+        assert_eq!(
+            ahead(at("2026-12-17T16:20:30Z")),
+            at("2026-12-17T16:20:30Z")
+        );
+        // A slot at 16:21:01 is prepared from 16:20:50.
+        let now = at("2026-12-17T16:20:05Z");
+        assert_eq!(prepare_in(now, 56), 45);
+        assert_eq!(prepare_in(at("2026-12-17T16:20:55Z"), 6), 0);
+    }
 
     #[test]
     fn refresh_modes_have_their_own_defaults_and_floors() {

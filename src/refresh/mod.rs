@@ -123,11 +123,12 @@ pub fn red_sources(
     resolution: Resolution,
     palette: Palette,
     list: ListLayout,
+    minutely: bool,
 ) -> (bool, bool) {
     if view >= previous.boards.len() {
         return (false, false);
     }
-    let before = board_frame(previous, view, page, now, resolution, palette);
+    let before = board_frame(previous, view, page, now, resolution, palette, minutely);
     (
         RedChange::between(then, &before, resolution, list).urgent(list),
         RedChange::between(&before, target, resolution, list).urgent(list),
@@ -135,7 +136,8 @@ pub fn red_sources(
 }
 
 /// Draws `view` of `snapshot` at `at` for the panel: no clock and leave
-/// times while it is not refreshing every minute.
+/// times while it is not refreshing every minute. `minutely`: the panel
+/// refreshes every minute whatever the departures (with partial refresh).
 pub fn board_frame(
     snapshot: &Snapshot,
     view: usize,
@@ -143,12 +145,13 @@ pub fn board_frame(
     at: Time,
     resolution: Resolution,
     palette: Palette,
+    minutely: bool,
 ) -> Vec<u8> {
     let options = Options {
         resolution,
         palette: Some(palette),
         page: Some(page),
-        calm: pace(&snapshot.boards[view], at) > 60,
+        calm: !minutely && pace(&snapshot.boards[view], at) > 60,
         // The planner removes "too late" rows itself, with a full refresh.
         keep_too_late: true,
         ..Options::default()
@@ -260,11 +263,22 @@ mod tests {
             sources: Default::default(),
         };
         let list = render::list_layout(PANEL);
-        let frame =
-            |snapshot: &Snapshot, at| board_frame(snapshot, 0, 0, at, PANEL, Palette::Tricolor);
+        let frame = |snapshot: &Snapshot, at| {
+            board_frame(snapshot, 0, 0, at, PANEL, Palette::Tricolor, false)
+        };
         let basis = (snapshot.clone(), frame(&snapshot, now));
         let sources = |target: &[u8], at| {
-            red_sources(&basis, target, 0, 0, at, PANEL, Palette::Tricolor, list)
+            red_sources(
+                &basis,
+                target,
+                0,
+                0,
+                at,
+                PANEL,
+                Palette::Tricolor,
+                list,
+                false,
+            )
         };
         // Leaving at 14:04: at 14:01 the red outline ("2 min") appears: time.
         let later = now + chrono::TimeDelta::minutes(1);

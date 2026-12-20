@@ -10,8 +10,57 @@ use crate::{
     render::{ACCENT, BLACK, ListLayout, Resolution},
 };
 
-/// Partial windows per refresh; each costs one refresh cycle.
-pub const MAX_WINDOWS: usize = 6;
+/// Partial windows per refresh; each costs one refresh cycle of its own
+/// (about two seconds), so a minute's changes fit well within the minute.
+pub const MAX_WINDOWS: usize = 16;
+/// Rows of one partial window at most: large windows are split into
+/// strips, which the panel refreshes more reliably than one large area.
+pub const STRIP_ROWS: usize = 48;
+/// Changed areas looked for before they are split and the most important
+/// ones chosen.
+const SEARCH_WINDOWS: usize = 64;
+
+/// `region` shrunk to the bytes and rows that differ between `before` and
+/// `after`; `None` when nothing in it does.
+pub fn tighten(region: Region, before: &[u8], after: &[u8], width: usize) -> Option<Region> {
+    let mut bounds: Option<(usize, usize, usize, usize)> = None;
+    for y in region.top..region.bottom {
+        for left in (region.left..region.right).step_by(8) {
+            let at = y * width + left;
+            if before[at..at + 8] != after[at..at + 8] {
+                bounds = Some(match bounds {
+                    None => (left, y, left + 8, y + 1),
+                    Some((l, t, r, _)) => (l.min(left), t, r.max(left + 8), y + 1),
+                });
+            }
+        }
+    }
+    bounds.map(|(left, top, right, bottom)| Region {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+/// `regions` split into strips of at most [`STRIP_ROWS`] rows, top first:
+/// the clock and the next departures before later rows.
+pub fn strips(regions: &[Region]) -> Vec<Region> {
+    let mut strips: Vec<Region> = regions
+        .iter()
+        .flat_map(|region| {
+            (region.top..region.bottom)
+                .step_by(STRIP_ROWS)
+                .map(move |top| Region {
+                    top,
+                    bottom: (top + STRIP_ROWS).min(region.bottom),
+                    ..*region
+                })
+        })
+        .collect();
+    strips.sort_by_key(|region| (region.top, region.left));
+    strips
+}
 
 /// How the next refresh brings the panel closer to the board.
 #[derive(Debug, PartialEq)]
@@ -165,7 +214,7 @@ pub fn plan(shown: Option<&[u8]>, target: &[u8], situation: Situation) -> Step {
             () => new,
         })
         .collect();
-    match windows(shown, &staged, resolution, MAX_WINDOWS) {
+    match windows(shown, &staged, resolution, SEARCH_WINDOWS) {
         // Only colours or deferred rows are missing: a full refresh when one
         // is needed, otherwise nothing.
         Some(regions) if regions.is_empty() => {
@@ -175,10 +224,27 @@ pub fn plan(shown: Option<&[u8]>, target: &[u8], situation: Situation) -> Step {
                 Step::Wait
             }
         }
-        Some(regions) => Step::Partial {
-            frame: staged,
-            regions,
-        },
+        // Small strips, the most important first; what does not fit this
+        // minute follows in the next.
+        Some(regions) => {
+            // Each strip only as wide and tall as its changes: less to send
+            // and to drive, and strips without changes go.
+            let width = resolution.width;
+            let regions: Vec<Region> = strips(&regions)
+                .into_iter()
+                .filter_map(|region| tighten(region, shown, &staged, width))
+                .take(MAX_WINDOWS)
+                .collect();
+            let mut frame = shown.to_vec();
+            for region in &regions {
+                for y in region.top..region.bottom {
+                    let row = y * width;
+                    frame[row + region.left..row + region.right]
+                        .copy_from_slice(&staged[row + region.left..row + region.right]);
+                }
+            }
+            Step::Partial { frame, regions }
+        }
         None => full,
     }
 }
@@ -238,8 +304,25 @@ mod tests {
             panic!("expected a partial refresh");
         };
         assert_eq!(frame, target);
-        // Both changes share one window, which stays clear of the red.
-        assert_eq!(regions.len(), 1);
+        // The changes become strips, and strips shrink to their changes:
+        // the clock digit and the countdown digit, a byte and a row each.
+        assert_eq!(
+            regions,
+            [
+                Region {
+                    left: 704,
+                    right: 712,
+                    top: 20,
+                    bottom: 21
+                },
+                Region {
+                    left: 696,
+                    right: 704,
+                    top: 255,
+                    bottom: 256
+                },
+            ]
+        );
         // Without partial refresh the same change waits for a full one.
         let full_only = Situation {
             partial: false,
@@ -408,5 +491,61 @@ mod tests {
         ));
         assert!(red_differs(&shown, &vec![WHITE; PANEL.pixels()]));
         assert!(!red_differs(&shown, &target));
+    }
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+
+    #[test]
+    fn large_windows_become_strips_and_the_top_comes_first() {
+        let tall = Region {
+            left: 0,
+            right: 800,
+            top: 100,
+            bottom: 230,
+        };
+        let header = Region {
+            left: 640,
+            right: 784,
+            top: 10,
+            bottom: 40,
+        };
+        let parts = strips(&[tall, header]);
+        assert_eq!(parts[0], header);
+        let rows: Vec<(usize, usize)> = parts[1..].iter().map(|r| (r.top, r.bottom)).collect();
+        assert_eq!(rows, [(100, 148), (148, 196), (196, 230)]);
+    }
+
+    #[test]
+    fn strips_shrink_to_their_changes() {
+        let width = 800;
+        let before = vec![crate::render::WHITE; width * 100];
+        let mut after = before.clone();
+        after[10 * width + 403] = crate::render::BLACK;
+        after[30 * width + 420] = crate::render::BLACK;
+        let strip = Region {
+            left: 0,
+            right: 800,
+            top: 0,
+            bottom: 48,
+        };
+        assert_eq!(
+            tighten(strip, &before, &after, width),
+            Some(Region {
+                left: 400,
+                right: 424,
+                top: 10,
+                bottom: 31
+            })
+        );
+        let empty = Region {
+            left: 0,
+            right: 800,
+            top: 48,
+            bottom: 96,
+        };
+        assert_eq!(tighten(empty, &before, &after, width), None);
     }
 }

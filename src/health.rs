@@ -91,6 +91,10 @@ pub struct PanelCommand {
     /// `inverted`); the service's setting when missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// For partial tests: `window` (a set-up per window) or `shared`; the
+    /// service's setting when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<String>,
 }
 
 /// One refresh or request of the panel service, for the diagnostics.
@@ -110,6 +114,12 @@ pub struct PanelEvent {
     /// How a partial refresh sent its data.
     #[serde(default)]
     pub mode: Option<String>,
+    /// Whether its windows had a set-up each (`window`) or one (`shared`).
+    #[serde(default)]
+    pub cycle: Option<String>,
+    /// BUSY time of each window, in milliseconds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows_busy_ms: Vec<u64>,
     /// Pixels in those windows.
     pub pixels: Option<usize>,
     /// Asked for on the diagnostics page.
@@ -194,6 +204,9 @@ pub struct PanelStatus {
     /// How partial refreshes send their data (`EPD_PARTIAL_MODE`).
     #[serde(default)]
     pub partial_mode: Option<String>,
+    /// Whether partial windows share a set-up (`EPD_PARTIAL_CYCLE`).
+    #[serde(default)]
+    pub partial_cycle: Option<String>,
     /// When the panel may make its next full refresh, after its rest.
     #[serde(default)]
     pub full_allowed_at: Option<Time>,
