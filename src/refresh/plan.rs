@@ -143,6 +143,9 @@ pub struct Situation {
     /// Another urgent red change comes next minute, and the red to add now
     /// has not waited yet: one full refresh can show both.
     pub batch: bool,
+    /// A red change has waited [`RED_LAG`](super::RED_LAG) for content to go
+    /// first.
+    pub red_waited: bool,
     /// Red that went away has waited long enough for a full refresh.
     pub removal_overdue: bool,
     /// The red changes come from new data and may still wait for a full
@@ -155,8 +158,10 @@ pub struct Situation {
 ///
 /// - Black-and-white changes are partial refreshes (about 1.5 s) in windows
 ///   clear of red, so red elsewhere stays. Large changes too.
-/// - Urgent red changes (see [`RedChange::urgent`]) take the next full
-///   refresh, unless another one follows next minute: then both share one.
+/// - Urgent red changes (see [`RedChange::urgent`]) take a full refresh once
+///   the black-and-white changes are on the panel (or after
+///   [`RED_LAG`](super::RED_LAG)), unless another one follows next minute:
+///   then both share one.
 /// - Red that only goes away in the "leave in" column waits for a full
 ///   refresh that happens anyway, at most [`REMOVAL_GRACE`](super::REMOVAL_GRACE); so does red
 ///   that new data brings, at most [`DATA_GRACE`](super::DATA_GRACE).
@@ -175,6 +180,7 @@ pub fn plan(shown: Option<&[u8]>, target: &[u8], situation: Situation) -> Step {
         cleanup_due,
         red_soon,
         batch,
+        red_waited,
         removal_overdue,
         data_wait,
     } = situation;
@@ -189,7 +195,7 @@ pub fn plan(shown: Option<&[u8]>, target: &[u8], situation: Situation) -> Step {
     let change = RedChange::between(shown, target, resolution, list);
     let urgent = change.urgent(list) && !data_wait;
     if full_allowed
-        && ((urgent && !(batch && !change.moved))
+        && ((urgent && red_waited && !(batch && !change.moved))
             || (cleanup_due && !red_soon)
             || (change.removed.is_some() && removal_overdue))
     {
@@ -277,6 +283,7 @@ mod tests {
             cleanup_due: false,
             red_soon: false,
             batch: false,
+            red_waited: true,
             removal_overdue: false,
             data_wait: false,
         }

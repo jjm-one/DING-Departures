@@ -81,6 +81,27 @@ pub fn pace(board: &Board, now: Time) -> u64 {
     }
 }
 
+/// Least time between two refreshes within a minute: changes in between
+/// go together with the next one.
+pub const WITHIN_MINUTE_GAP: TimeDelta = TimeDelta::seconds(15);
+
+/// When `board` next changes by itself: a departure's countdown, its "too
+/// late" and its leaving all change at the departure's own second within a
+/// minute; the stale mark at `stale_at`.
+pub fn next_change(board: &Board, now: Time) -> Option<Time> {
+    board
+        .departures
+        .iter()
+        .map(|row| row.effective())
+        .filter(|&at| at > now)
+        .map(|at| {
+            let minutes = ((at - now).num_milliseconds() - 1) / 60_000;
+            at - TimeDelta::minutes(minutes)
+        })
+        .chain((board.stale_at > now).then_some(board.stale_at))
+        .min()
+}
+
 /// When the pace next speeds up, as the next departure to leave for comes
 /// within 25 or 15 minutes.
 pub fn pace_change(board: &Board, now: Time) -> Option<Time> {

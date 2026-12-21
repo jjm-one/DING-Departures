@@ -371,6 +371,20 @@ struct HeaderBoxes {
     clock: Option<Rect>,
 }
 
+/// The date for the header, next to the clock: `21. Dez`.
+pub(crate) fn day(now: Time, lang: Language) -> String {
+    use chrono::Datelike;
+    const DE: [&str; 12] = [
+        "Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez",
+    ];
+    const EN: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let local = now.with_timezone(&chrono_tz::Europe::Berlin);
+    let month = local.month0() as usize;
+    format!("{}. {}", local.day(), lang.pick(DE[month], EN[month]))
+}
+
 fn header(
     frame: &mut Frame,
     board: Option<&Board>,
@@ -417,7 +431,19 @@ fn header(
             width: width + 8.0,
             height: TITLE + 8.0,
         });
-        name_right -= width + 24.0;
+        // The date on the same line, before the clock.
+        let date = day(now, lang);
+        let date_right = RIGHT - width - 14.0;
+        frame.text(
+            &date,
+            date_right,
+            TITLE_MIDDLE + 2.0,
+            Text {
+                align: Align::Right,
+                ..regular(LABEL)
+            },
+        );
+        name_right = date_right - text_width(&date, LABEL, false) - 24.0;
     }
     let name_left = LEFT + 2.0 * ROUNDEL + 12.0;
     frame.text(
@@ -1936,6 +1962,16 @@ mod tests {
             .filter(|&x| (top..bottom).any(|y| frame.pixels[y * frame.width + x] == color))
             .collect();
         Some((*columns.first()?, *columns.last()?))
+    }
+
+    #[test]
+    fn the_date_follows_berlin_time() {
+        let at: Time = "2026-12-21T09:41:00Z".parse().unwrap();
+        assert_eq!(day(at, Language::De), "21. Dez");
+        assert_eq!(day(at, Language::En), "21. Dec");
+        // Half past midnight in Berlin is still the previous day in UTC.
+        let new_year: Time = "2026-12-31T23:30:00Z".parse().unwrap();
+        assert_eq!(day(new_year, Language::De), "1. Jan");
     }
 
     #[test]

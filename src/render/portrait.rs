@@ -78,13 +78,26 @@ fn header(
         width: time_width + 8.0,
         height: ROW + 8.0,
     });
+    // The date on the same line, before the clock.
+    let date = super::day(now, lang);
+    let date_right = RIGHT - time_width - 10.0;
+    frame.text(
+        &date,
+        date_right,
+        NAME_MIDDLE + 1.0,
+        Text {
+            align: Align::Right,
+            ..regular(CAPTION)
+        },
+    );
+    let date_left = date_right - text_width(&date, CAPTION, false);
     let name_left = LEFT + 2.0 * ROUNDEL + 10.0;
     frame.text(
         board.map_or(text("Abfahrten", "Departures"), |board| board.name.as_str()),
         name_left,
         NAME_MIDDLE,
         Text {
-            width: RIGHT - time_width - 14.0 - name_left,
+            width: date_left - 14.0 - name_left,
             min_size: SMALL,
             ..bold(ROW)
         },

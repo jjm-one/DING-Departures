@@ -39,7 +39,7 @@ pub struct Event {
     pub frame: Vec<u8>,
     /// The stop shown.
     pub view: usize,
-    /// Rows dropped because they read "too late".
+    /// Rows this refresh leaves out because they now read "too late".
     pub dropped: usize,
 }
 
@@ -118,7 +118,12 @@ fn run(
         let decision = planner.decide(&snapshot, now, palette, setup);
         let (kind, seconds, regions, frame) = match &decision.step {
             Step::Wait => {
-                now += TimeDelta::seconds(poll_seconds(now) as i64);
+                let minute = now + TimeDelta::seconds(poll_seconds(now) as i64);
+                let view = decision.view;
+                now = planner
+                    .within_minute(setup, &decision.data, view, now)
+                    .map_or(minute, |at| at.min(minute))
+                    .max(now + TimeDelta::seconds(1));
                 continue;
             }
             Step::Partial { frame, regions } => (
@@ -140,7 +145,7 @@ fn run(
             regions,
             frame,
             view,
-            dropped: decision.drop.len(),
+            dropped: decision.drop.difference(planner.dropped()).count(),
         });
         planner.record(decision, now, kind == Kind::Full);
         let done = now + TimeDelta::milliseconds((seconds * 1000.0) as i64);
@@ -244,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn notice_pages_turn_while_leaving_soon_without_extra_full_refreshes() {
+    fn notice_pages_turn_while_leaving_soon_with_few_full_refreshes() {
         use crate::model::Notice;
         let now: Time = "2026-12-12T14:00:01Z".parse().unwrap();
         // Leaving every few minutes: the panel refreshes every minute.
@@ -271,7 +276,8 @@ mod tests {
             .collect();
         let several = simulate(&snapshot, setup, Palette::Tricolor, now, until);
         // Three pages: all shown within 20 minutes, each for at most
-        // ROTATION_LIMIT, and with no more full refreshes than one page.
+        // ROTATION_LIMIT, and at most one more full refresh for each page
+        // turned.
         let shown = pages(&several);
         let mut seen = shown.clone();
         seen.sort();
@@ -289,7 +295,7 @@ mod tests {
             );
         }
         assert!(
-            fulls(&several) <= fulls(&single) + 1,
+            fulls(&several) <= fulls(&single) + 2,
             "{} vs {}",
             fulls(&several),
             fulls(&single)

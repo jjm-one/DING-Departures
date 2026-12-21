@@ -24,9 +24,9 @@ use timing::pace;
 
 /// Partial refreshes can leave faint ghosts; a full refresh clears them at
 /// the latest after this many partial ones (`EPD_MAX_PARTIALS`), and a
-/// thorough one comes every hour anyway. Red changes bring full refreshes
-/// far more often than this.
-pub const MAX_PARTIALS: u8 = 60;
+/// thorough one comes every hour anyway. With refreshes within the minute
+/// there can be a few partial ones a minute.
+pub const MAX_PARTIALS: u8 = 180;
 
 /// Fast full refreshes clean up less thoroughly than the normal one, which
 /// therefore runs at least this often (and first after start).
@@ -38,6 +38,10 @@ pub const LOOKAHEAD_MINUTES: i64 = 3;
 /// Red that only goes away waits at most this long for a full refresh,
 /// one panel rest.
 pub const REMOVAL_GRACE: Duration = Duration::from_secs(180);
+
+/// Longest wait of an urgent red change for the black-and-white changes to
+/// go first, as partial refreshes.
+pub const RED_LAG: Duration = Duration::from_secs(45);
 
 /// Red that new data brings (a delay, a cancellation) waits at most this
 /// long for a full refresh that happens anyway: a minute, so changes in
@@ -89,16 +93,6 @@ pub fn without(snapshot: &Snapshot, hidden: &HashSet<RowId>) -> Snapshot {
         }
     }
     snapshot
-}
-
-/// Keeps only the rows of `hidden` still in `snapshot`.
-pub fn prune(hidden: &mut HashSet<RowId>, snapshot: &Snapshot) {
-    let present: HashSet<RowId> = snapshot
-        .boards
-        .iter()
-        .flat_map(|board| board.departures.iter().map(|row| row_id(&board.id, row)))
-        .collect();
-    hidden.retain(|id| present.contains(id));
 }
 
 /// What a board shows apart from the time of the last fetch: departures,
@@ -410,17 +404,12 @@ mod tests {
         let mut stale = board.clone();
         stale.stale_at = now;
         assert!(late_rows(&stale, now).is_empty());
-        let mut hidden: HashSet<RowId> = late.into_iter().collect();
+        let hidden: HashSet<RowId> = late.into_iter().collect();
         let lines: Vec<_> = without(&snapshot, &hidden).boards[0]
             .departures
             .iter()
             .map(|row| row.line.clone())
             .collect();
         assert_eq!(lines, ["2", "3", "4"]);
-        prune(&mut hidden, &snapshot);
-        assert_eq!(hidden.len(), 1);
-        snapshot.boards[0].departures.remove(0);
-        prune(&mut hidden, &snapshot);
-        assert!(hidden.is_empty());
     }
 }

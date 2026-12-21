@@ -383,10 +383,17 @@ fn main() -> Result<()> {
             if decision.target.is_empty() {
                 status.unchanged += 1;
             }
+            let now = Utc::now();
             let seconds = if config.partial {
-                prepare_in(Utc::now(), poll_seconds(Utc::now()))
+                // The next change within the minute, or the next minute.
+                let minute = prepare_in(now, poll_seconds(now));
+                panel
+                    .within_minute(config.setup(), &decision.data, decision.view, now)
+                    .map_or(minute, |at| {
+                        minute.min((at - now).num_seconds().max(0) as u64)
+                    })
             } else {
-                poll_seconds(Utc::now())
+                poll_seconds(now)
             };
             status.next_refresh_at = Some(
                 panel
@@ -836,7 +843,13 @@ fn wait_for_next(
     let interval = config.setup().interval(board, now);
     let wait = (wake - now).num_seconds().max(0) as u64;
     if config.partial {
-        pause(stop, prepare_in(now, wait));
+        // A change within the minute goes at once; the minute's refresh is
+        // prepared ahead.
+        let seconds = match panel.within_minute(config.setup(), snapshot, view, now) {
+            Some(at) if at <= wake => (at - now).num_seconds().max(0) as u64,
+            _ => prepare_in(now, wait),
+        };
+        pause(stop, seconds);
         return;
     }
     if interval <= 60 {

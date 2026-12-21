@@ -6,10 +6,12 @@
 //! the web service's simulation drives it on a virtual clock.
 
 use super::{
-    CLEAN_INTERVAL, DATA_GRACE, LOOKAHEAD_MINUTES, MAX_PARTIALS, REMOVAL_GRACE, ROTATION_LIMIT,
-    RedChange, RowId, Situation, Step, board_frame, late_rows, plan, prune, red_differs,
+    CLEAN_INTERVAL, DATA_GRACE, LOOKAHEAD_MINUTES, MAX_PARTIALS, RED_LAG, REMOVAL_GRACE,
+    ROTATION_LIMIT, RedChange, RowId, Situation, Step, board_frame, late_rows, plan, red_differs,
     red_sources, row_id,
-    timing::{cooled_down, next_slot, pace, pace_change, poll_seconds},
+    timing::{
+        WITHIN_MINUTE_GAP, cooled_down, next_change, next_slot, pace, pace_change, poll_seconds,
+    },
     without,
 };
 use crate::{
@@ -91,8 +93,10 @@ pub struct Planner {
     /// newer data has been waiting for a full refresh.
     basis: Option<(Snapshot, Vec<u8>)>,
     data_red: Option<Time>,
-    /// Rows a full refresh dropped early because they read "too late".
+    /// Rows the panel leaves out because they read "too late".
     dropped: HashSet<RowId>,
+    /// When the last refresh started.
+    last_started: Option<Time>,
     /// When the panel last switched stops, and whether a stop was chosen
     /// (by the timer or a button) rather than the default.
     switched: Option<Time>,
@@ -111,7 +115,8 @@ pub struct Decision {
     pub target: Vec<u8>,
     /// The data drawn: the snapshot without the dropped rows.
     pub data: Snapshot,
-    /// Rows this full refresh drops because they read "too late".
+    /// Rows left out because they read "too late" (on stops that remove
+    /// them), as in the browser.
     pub drop: HashSet<RowId>,
     /// The stop shown.
     pub view: usize,
@@ -134,8 +139,13 @@ impl Planner {
     ) -> Decision {
         let resolution = setup.model.resolution();
         let list: ListLayout = render::list_layout(resolution);
-        prune(&mut self.dropped, snapshot);
-        let actual = without(snapshot, &self.dropped);
+        // Rows that read "too late" go with whichever refresh comes next.
+        let late: HashSet<RowId> = snapshot
+            .boards
+            .iter()
+            .flat_map(|board| late_rows(board, now))
+            .collect();
+        let actual = without(snapshot, &late);
         let boards = actual.boards.len();
         // Without a timer or a press, the panel stays on the default stop.
         if !self.chosen && self.station != actual.default_board.min(boards - 1) {
@@ -167,15 +177,23 @@ impl Planner {
         let (mut view, mut page) = (self.station % boards, self.page);
         let mut target = draw(view, page, now);
         // Look ahead: red that will change soon (a countdown reaching its
-        // last minutes, a row leaving) needs the next full refresh.
-        let ahead: Vec<Vec<u8>> = if setup.partial {
-            (1..=LOOKAHEAD_MINUTES)
-                .map(|minutes| draw(view, page, now + TimeDelta::minutes(minutes)))
-                .collect()
-        } else {
-            Vec::new()
+        // last minutes, a row leaving) needs the next full refresh. Drawn
+        // only when a decision needs it: most refreshes are partial ones.
+        let ahead = std::cell::OnceCell::new();
+        let first = (view, page, target.clone());
+        let ahead = || {
+            ahead.get_or_init(|| {
+                let (view, page, _) = first;
+                if setup.partial {
+                    (1..=LOOKAHEAD_MINUTES)
+                        .map(|minutes| draw(view, page, now + TimeDelta::minutes(minutes)))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            })
         };
-        let red_soon = ahead.iter().any(|later| red_differs(&target, later));
+        let red_soon = || ahead().iter().any(|later| red_differs(&first.2, later));
         let full_allowed = self
             .last_full
             .is_none_or(|last| cooled_down(elapsed(last, now)));
@@ -203,7 +221,7 @@ impl Planner {
         let overdue = self
             .rotated
             .is_some_and(|last| elapsed(last, now) >= ROTATION_LIMIT);
-        let mut rotate = switch_now || due && full_allowed && (!red_soon || overdue);
+        let mut rotate = switch_now || due && full_allowed && (overdue || !red_soon());
         let turn = |view: &mut usize, page: &mut u64| {
             if switch_now {
                 *view = (self.station + 1) % boards;
@@ -223,7 +241,7 @@ impl Planner {
                 step: Step::Wait,
                 target: Vec::new(),
                 data: snapshot.clone(),
-                drop: HashSet::new(),
+                drop: late,
                 view,
                 page,
                 rotate,
@@ -236,9 +254,17 @@ impl Planner {
         });
         let batch = adds
             && self.red_added.is_none()
-            && ahead.first().is_some_and(|next| {
+            && ahead().first().is_some_and(|next| {
                 RedChange::between(&target, next, resolution, list).urgent(list)
             });
+        // Red waits for content: black changes go first as partial refreshes,
+        // the red follows with a full refresh once nothing else is pending,
+        // or after [`RED_LAG`].
+        let red_waited = [self.red_added, self.red_left]
+            .into_iter()
+            .flatten()
+            .min()
+            .is_some_and(|since| elapsed(since, now) >= RED_LAG);
         let removal_overdue = self
             .red_left
             .is_some_and(|since| elapsed(since, now) >= REMOVAL_GRACE);
@@ -262,17 +288,20 @@ impl Planner {
         let data_due = self
             .data_red
             .is_some_and(|since| elapsed(since, now) >= DATA_GRACE);
+        let cleanup_due = self.partials >= setup.max_partials
+            || self
+                .last_full
+                .is_some_and(|last| elapsed(last, now) >= CLEAN_INTERVAL);
         let situation = Situation {
             resolution,
             list,
             partial: setup.partial,
             full_allowed,
-            cleanup_due: self.partials >= setup.max_partials
-                || self
-                    .last_full
-                    .is_some_and(|last| elapsed(last, now) >= CLEAN_INTERVAL),
-            red_soon,
+            cleanup_due,
+            // Only asked for with a clean-up due (see [`plan`]).
+            red_soon: cleanup_due && red_soon(),
             batch,
+            red_waited,
             removal_overdue,
             data_wait: data_urgent && !data_due && !time_urgent && !reordered,
         };
@@ -290,9 +319,7 @@ impl Planner {
             turn(&mut view, &mut page);
             target = draw(view, page, now);
         }
-        // A full refresh may move rows: it shows the true order and drops
-        // the rows that read "too late" now instead of leaving them until
-        // they have gone.
+        // A full refresh shows the true order.
         let snapshot = if step == Step::Full {
             &actual
         } else {
@@ -309,31 +336,15 @@ impl Planner {
                 setup.partial,
             );
         }
-        let decision = |step| Decision {
+        Decision {
             step,
-            target: Vec::new(),
+            target,
             data: snapshot.clone(),
-            drop: HashSet::new(),
+            drop: late,
             view,
             page,
             rotate,
             switch: switch_now,
-        };
-        if step == Step::Full {
-            let drop: HashSet<RowId> = late_rows(&snapshot.boards[view], now).into_iter().collect();
-            if !drop.is_empty() {
-                let data = without(snapshot, &drop);
-                return Decision {
-                    target: board_frame(&data, view, page, now, resolution, palette, setup.partial),
-                    data,
-                    drop,
-                    ..decision(step)
-                };
-            }
-        }
-        Decision {
-            target,
-            ..decision(step)
         }
     }
 
@@ -348,6 +359,8 @@ impl Planner {
 
     /// Remembers a refresh that `started` and succeeded; returns what it was.
     pub fn record(&mut self, decision: Decision, started: Time, clean: bool) -> String {
+        self.last_started = Some(started);
+        self.dropped = decision.drop;
         match decision.step {
             Step::Partial { frame, regions } => {
                 self.partials += 1;
@@ -363,7 +376,6 @@ impl Planner {
                 }
                 self.partials = 0;
                 self.forced = false;
-                self.dropped.extend(decision.drop);
                 self.basis = Some((decision.data, decision.target.clone()));
                 self.data_red = None;
                 self.shown = Some(decision.target);
@@ -461,6 +473,39 @@ impl Planner {
         self.partials
     }
 
+    /// A refresh before the next minute for what `snapshot` shows of stop
+    /// `view` changing by itself (a countdown, a row leaving), as the
+    /// browser shows it: with partial refresh only, [`WITHIN_MINUTE_GAP`]
+    /// after the last refresh at the earliest, and not right before the
+    /// minute, whose refresh brings it anyway.
+    pub fn within_minute(
+        &self,
+        setup: Setup,
+        snapshot: &Snapshot,
+        view: usize,
+        now: Time,
+    ) -> Option<Time> {
+        if !setup.partial {
+            return None;
+        }
+        let change = next_change(snapshot.boards.get(view)?, now)?;
+        let earliest = self
+            .last_started
+            .map_or(now, |last| last + WITHIN_MINUTE_GAP)
+            .max(now);
+        // On the next whole second after the change.
+        let at = change.max(earliest);
+        let at = Time::from_timestamp(at.timestamp() + 1, 0)?;
+        let minute =
+            Time::from_timestamp(now.timestamp() - now.timestamp().rem_euclid(60) + 60, 0)?;
+        (at <= minute - WITHIN_MINUTE_GAP).then_some(at)
+    }
+
+    /// Rows the panel leaves out because they read "too late".
+    pub fn dropped(&self) -> &HashSet<RowId> {
+        &self.dropped
+    }
+
     /// When the panel may make its next full refresh.
     pub fn full_allowed_at(&self) -> Option<Time> {
         self.last_full
@@ -504,6 +549,9 @@ impl Planner {
         if let Some(change) = pace_change(board, now) {
             wait = wait.min((change - now).num_seconds().max(0) as u64 + 1);
         }
+        if let Some(at) = self.within_minute(setup, shown, view, now) {
+            wait = wait.min((at - now).num_seconds().max(0) as u64);
+        }
         if let Some(since) = self.data_red {
             let left = DATA_GRACE.saturating_sub(elapsed(since, now)).as_secs();
             wait = wait.min(left + poll_seconds(now + TimeDelta::seconds(left as i64)));
@@ -518,7 +566,7 @@ mod tests {
     use crate::refresh::sample;
 
     #[test]
-    fn full_refreshes_drop_rows_that_are_too_late() {
+    fn rows_that_are_too_late_leave_with_the_next_refresh() {
         let setup = Setup::new(Model::ColorV2);
         let now: Time = "2026-12-12T14:00:00Z".parse().unwrap();
         // Walking 5 minutes: line 1 (leave 13:57) is too late, line 2
@@ -537,17 +585,18 @@ mod tests {
         assert_eq!(lines(&first.data), ["2", "3", "4", "5"]);
         assert_eq!(first.drop.len(), 1);
         panel.record(first, now, true);
-        // A minute later line 2 is too late too, but without a full refresh
-        // it stays, reading "too late"; line 1 stays dropped.
+        // A minute later line 2 is too late too: it goes with the partial
+        // refresh, as in the browser.
         let later = now + TimeDelta::minutes(1);
         let next = panel.decide(&snapshot, later, Palette::Tricolor, setup);
-        assert_ne!(next.step, Step::Full);
-        assert!(next.drop.is_empty());
-        assert_eq!(lines(&next.data), ["2", "3", "4", "5"]);
-        // Dropped rows are forgotten once they leave the data.
-        let gone = sample(now, &[5, 9, 12, 20]);
-        panel.decide(&gone, later, Palette::Tricolor, setup);
-        assert!(panel.dropped.is_empty());
+        assert!(matches!(next.step, Step::Partial { .. }));
+        assert_eq!(next.drop.len(), 2);
+        assert_eq!(lines(&next.data), ["3", "4", "5"]);
+        panel.record(next, later, false);
+        // Rows leave the list of dropped ones once they leave the data.
+        let gone = sample(now, &[9, 12, 20]);
+        let after = panel.decide(&gone, later, Palette::Tricolor, setup);
+        assert!(after.drop.is_empty());
     }
 
     #[test]
