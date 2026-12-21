@@ -537,7 +537,13 @@ impl Planner {
     ) -> Time {
         let board = &shown.boards[view];
         let interval = setup.interval(board, now);
-        let mut wait = next_slot(now, started, interval);
+        // With partial refresh every minute gets its refresh, however
+        // recently one ran within the minute before.
+        let mut wait = if setup.partial {
+            poll_seconds(now)
+        } else {
+            next_slot(now, started, interval)
+        };
         if let (Some(seconds), Some(last), true) = (
             shown.panel.switch_seconds,
             self.switched,
@@ -597,6 +603,37 @@ mod tests {
         let gone = sample(now, &[9, 12, 20]);
         let after = panel.decide(&gone, later, Palette::Tricolor, setup);
         assert!(after.drop.is_empty());
+    }
+
+    #[test]
+    fn changes_within_the_minute_get_their_own_refresh() {
+        let setup = Setup::new(Model::ColorV2);
+        let now: Time = "2026-12-12T14:00:01Z".parse().unwrap();
+        // Leaving at 14:08:38: the countdown changes at :38 of every minute.
+        let mut snapshot = sample(now, &[8]);
+        snapshot.boards[0].departures[0].planned_at += TimeDelta::seconds(37);
+        let mut panel = Planner::default();
+        let first = panel.decide(&snapshot, now, Palette::Tricolor, setup);
+        panel.record(first, now, true);
+        let done = now + TimeDelta::seconds(20);
+        let wake = panel.next_wake(setup, &snapshot, 0, now, done);
+        assert_eq!(wake.format("%H:%M:%S").to_string(), "14:00:39");
+        // That refresh does not push the next minute's out.
+        let second = panel.decide(&snapshot, wake, Palette::Tricolor, setup);
+        assert!(matches!(second.step, Step::Partial { .. }));
+        panel.record(second, wake, true);
+        let after = wake + TimeDelta::seconds(4);
+        let next = panel.next_wake(setup, &snapshot, 0, wake, after);
+        assert_eq!(next.format("%H:%M:%S").to_string(), "14:01:01");
+        // Nothing right before the minute: its refresh brings the change.
+        snapshot.boards[0].departures[0].planned_at += TimeDelta::seconds(12);
+        assert!(panel.within_minute(setup, &snapshot, 0, after).is_none());
+        // Without partial refresh only the pace counts.
+        let full = Setup {
+            partial: false,
+            ..setup
+        };
+        assert!(panel.within_minute(full, &snapshot, 0, now).is_none());
     }
 
     #[test]

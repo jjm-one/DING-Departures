@@ -17,9 +17,11 @@ pub const MAX_WINDOWS: usize = 16;
 /// Changed areas looked for before they are split and the most important
 /// ones chosen.
 const SEARCH_WINDOWS: usize = 64;
-/// Rows of one partial window at most: large windows are split into
-/// strips, which the panel refreshes more reliably than one large area.
-pub const STRIP_ROWS: usize = 48;
+/// Rows of one partial window at most: larger windows are split into
+/// strips, the top ones first. Each window costs a controller cycle of its
+/// own (about two seconds, whatever its size), so strips are tall: the
+/// departure list fits in three.
+pub const STRIP_ROWS: usize = 160;
 
 /// `region` shrunk to the bytes and rows that differ between `before` and
 /// `after`; `None` when nothing in it does.
@@ -512,7 +514,7 @@ mod strip_tests {
             left: 0,
             right: 800,
             top: 100,
-            bottom: 230,
+            bottom: 430,
         };
         let header = Region {
             left: 640,
@@ -523,7 +525,7 @@ mod strip_tests {
         let parts = strips(&[tall, header]);
         assert_eq!(parts[0], header);
         let rows: Vec<(usize, usize)> = parts[1..].iter().map(|r| (r.top, r.bottom)).collect();
-        assert_eq!(rows, [(100, 148), (148, 196), (196, 230)]);
+        assert_eq!(rows, [(100, 260), (260, 420), (420, 430)]);
     }
 
     #[test]
