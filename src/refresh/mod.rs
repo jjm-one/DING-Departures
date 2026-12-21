@@ -151,6 +151,59 @@ pub fn board_frame(
     palette: Palette,
     minutely: bool,
 ) -> Vec<u8> {
+    use std::{
+        collections::VecDeque,
+        hash::{DefaultHasher, Hash, Hasher},
+        sync::Mutex,
+    };
+    type Key = (u64, usize, u64, Time, (usize, usize), Palette, bool);
+    /// Frames drawn lately: the planner draws the same moments again and
+    /// again (each step looks a few minutes ahead, the next step draws those
+    /// minutes once more), and drawing is most of its work.
+    static DRAWN: Mutex<VecDeque<(Key, Vec<u8>)>> = Mutex::new(VecDeque::new());
+    const KEPT: usize = 24;
+    let mut hasher = DefaultHasher::new();
+    serde_json::to_vec(snapshot)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    let key: Key = (
+        hasher.finish(),
+        view,
+        page,
+        at,
+        (resolution.width, resolution.height),
+        palette,
+        minutely,
+    );
+    let drawn = |cache: &VecDeque<(Key, Vec<u8>)>| {
+        cache
+            .iter()
+            .find(|(seen, _)| *seen == key)
+            .map(|(_, pixels)| pixels.clone())
+    };
+    if let Some(pixels) = drawn(&DRAWN.lock().unwrap_or_else(|error| error.into_inner())) {
+        return pixels;
+    }
+    let pixels = draw_frame(snapshot, view, page, at, resolution, palette, minutely);
+    let mut cache = DRAWN.lock().unwrap_or_else(|error| error.into_inner());
+    if drawn(&cache).is_none() {
+        if cache.len() == KEPT {
+            cache.pop_front();
+        }
+        cache.push_back((key, pixels.clone()));
+    }
+    pixels
+}
+
+fn draw_frame(
+    snapshot: &Snapshot,
+    view: usize,
+    page: u64,
+    at: Time,
+    resolution: Resolution,
+    palette: Palette,
+    minutely: bool,
+) -> Vec<u8> {
     let options = Options {
         resolution,
         palette: Some(palette),

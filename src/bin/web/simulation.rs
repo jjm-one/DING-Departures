@@ -37,6 +37,7 @@ pub struct Simulation {
     configured: Model,
     partial: bool,
     minimum: u64,
+    max_partials: u8,
     /// Identifies this run in frame URLs, so a page never mixes two runs.
     generation: u64,
     from: Time,
@@ -108,8 +109,11 @@ fn run(
         (memory.stamp, memory.board.clone())
     };
     let snapshot = snapshot
-        .filter(|snapshot| clock_ready() && !snapshot.boards.is_empty())
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "No snapshot"))?;
+        .filter(|snapshot| !snapshot.boards.is_empty())
+        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "No data"))?;
+    if !clock_ready() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "Clock not synchronized"));
+    }
     // The configured panel runs as the panel service has it set up;
     // other panels with their defaults.
     let setup = match &status {
@@ -137,6 +141,7 @@ fn run(
                 && simulation.configured == configured
                 && simulation.partial == setup.partial
                 && simulation.minimum == setup.minimum
+                && simulation.max_partials == setup.max_partials
                 && age >= TimeDelta::zero()
                 && age < HORIZON / 2
                 && !(fresh && age > TimeDelta::seconds(30))
@@ -212,6 +217,7 @@ fn run(
         configured,
         partial: setup.partial,
         minimum: setup.minimum,
+        max_partials: setup.max_partials,
         generation,
         from,
         json: serde_json::to_vec(&json).unwrap_or_default().into(),
@@ -228,12 +234,19 @@ fn run(
     Ok(simulation)
 }
 
-/// `/panel/simulation.json`: the refreshes of the next hour.
+/// How long a request waits for a simulation already running (on a slow
+/// Pi one can take a minute) before it asks the browser to try again.
+const QUEUE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `/panel/simulation.json`: the refreshes of the next hour. One simulation
+/// runs at a time; later requests wait for it and mostly reuse its result.
 pub async fn timeline(
     State(web): State<Arc<Web>>,
     Query(query): Query<SimulationQuery>,
 ) -> Response {
-    let Ok(permit) = web.simulation_slot.clone().try_acquire_owned() else {
+    let Ok(Ok(permit)) =
+        tokio::time::timeout(QUEUE, web.simulation_slot.clone().acquire_owned()).await
+    else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "2")],
@@ -358,6 +371,11 @@ fn strings(language: Language) -> String {
         "dataAt": pick("Daten von", "Data from"),
         "loading": pick("Simuliere …", "Simulating …"),
         "failed": pick("Keine Daten für die Simulation.", "No data to simulate."),
+        "noClock": pick(
+            "Die Uhr des Pi ist noch nicht synchronisiert.",
+            "The Pi's clock is not synchronized yet.",
+        ),
+        "error": pick("Simulation fehlgeschlagen", "Simulation failed"),
         "seconds": pick("s", "s"),
         "minutes": pick("min", "min"),
     })

@@ -47,7 +47,7 @@ The local board exposes diagnostics at `/debug` and `/api/v1/diagnostics`. They 
 
 ## Panel simulation
 
-Open `/panel` on the local board to see how the current dataset would refresh over the next hour. The simulation shares the panel's planner and uses the reported panel mode or the defaults for the selected model.
+Open `/panel` on the local board to see how the current dataset would refresh over the next hour. The simulation shares the panel's planner and uses the reported panel mode or the defaults for the selected model. On a Raspberry Pi a run can take up to a minute; the page shows how long it has been waiting, and says so when there is no data yet or the Pi's clock is not synchronized.
 
 - Choose live, 10×, or 60× playback, drag the timeline, or select a refresh from the list.
 - Full and fast refreshes show a flash and then the red ink. Partial refreshes update only the highlighted windows.

@@ -70,32 +70,61 @@ function setPlaying(value) {
 
 let loadSequence = 0;
 
-// Load a generated timeline. Only the most recent selection can replace the active run.
+// Load a generated timeline. Only the most recent selection can replace the
+// active run. On a slow Pi a run can take a minute: the page shows how long
+// it has waited and says why when there is nothing to show.
 async function load(panel, fresh) {
   const sequence = ++loadSequence;
-  $("#state").textContent = S.loading;
+  const started = performance.now();
+  const waiting = () => {
+    const seconds = Math.round((performance.now() - started) / 1000);
+    $("#state").textContent = seconds < 2 ? S.loading : `${S.loading} ${seconds} ${S.seconds}`;
+  };
+  waiting();
+  const ticker = setInterval(waiting, 1000);
   const query = new URLSearchParams();
   if (panel) query.set("panel", panel);
   if (fresh) query.set("fresh", "true");
+  let next = null;
   try {
-    for (let attempt = 0; ; attempt++) {
+    for (;;) {
       const response = await fetch(`/api/v1/panel/simulation?${query}`, { cache: "no-store" });
       if (sequence !== loadSequence) return;
-      if (response.status === 503 && response.headers.has("Retry-After") && attempt < 10) {
+      if (response.ok) {
+        next = await response.json();
+        break;
+      }
+      const reason = await response.text();
+      // Still busy with an earlier run: keep waiting while the page is open.
+      if (response.status === 503 && response.headers.has("Retry-After")) {
         await new Promise((resolve) => setTimeout(resolve, 2000));
         if (sequence !== loadSequence) return;
         continue;
       }
-      if (!response.ok) throw new Error("Simulation unavailable");
-      const next = await response.json();
-      if (sequence !== loadSequence) return;
-      sim = next;
-      break;
+      throw new Error(
+        /clock/i.test(reason)
+          ? S.noClock
+          : response.status === 503
+            ? S.failed
+            : `${S.error} (HTTP ${response.status})`,
+      );
     }
-  } catch {
-    if (sequence === loadSequence) $("#state").textContent = S.failed;
-    return;
+    if (sequence !== loadSequence) return;
+    show(next);
+  } catch (error) {
+    if (sequence === loadSequence) {
+      $("#state").textContent =
+        error instanceof TypeError ? `${S.error}: ${error.message}` : error.message;
+      console.error(error);
+    }
+  } finally {
+    clearInterval(ticker);
   }
+}
+
+// Make `next` the active run.
+function show(next) {
+  sim = next;
   frames = new Map();
   pending = new Map();
   ghosts = new Map();
