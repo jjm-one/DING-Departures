@@ -85,3 +85,25 @@ docker compose -f compose.yaml -f compose.ntp.yaml up -d
 ```
 
 Keep the overlay in subsequent Compose commands for that installation.
+
+## Start again after a restart
+
+Every service has `restart: unless-stopped`: after a reboot or a restart of Docker, each container that was running comes back, and one you stopped by hand stays stopped. This holds with the time synchronization overlay too, which only adds a mount.
+
+Docker must start after the clock service and the services need time to stop (a refresh of the panel takes up to two minutes). On a host with systemd:
+
+```sh
+sudo systemctl enable docker.service
+sudo systemctl edit docker.service
+```
+
+```ini
+[Unit]
+After=systemd-timesyncd.service
+Wants=systemd-timesyncd.service
+
+[Service]
+TimeoutStopSec=210
+```
+
+Shut down with `sudo shutdown -h now` or `sudo reboot`, not by cutting the power: a panel that loses power during a refresh can show a damaged image until the next full refresh.

@@ -75,7 +75,7 @@ services:
     <<: *hardening
     profiles: [panel]
     image: ${DING_IMAGE_PREFIX:-ghcr.io/jjm-one/ding-departures}-spi:${DING_IMAGE_TAG:-latest}
-    restart: "on-failure:3"
+    restart: unless-stopped
     stop_grace_period: 200s
     network_mode: none
     depends_on: [collector]
