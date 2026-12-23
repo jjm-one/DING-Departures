@@ -51,13 +51,26 @@ pub struct FileStamp {
 impl FileStamp {
     /// The stamp of `path`, if it can be read.
     pub fn of(path: &Path) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
         let meta = fs::metadata(path).ok()?;
         Some(Self {
             modified: meta.modified().ok()?,
             len: meta.len(),
-            inode: meta.ino(),
+            inode: inode(&meta),
         })
+    }
+}
+
+/// The file's inode; 0 where there are none (the browser build never reads
+/// files).
+fn inode(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::MetadataExt::ino(meta)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
     }
 }
 
