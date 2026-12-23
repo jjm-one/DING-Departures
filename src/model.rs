@@ -13,7 +13,7 @@ pub type Time = DateTime<Utc>;
 /// Schema name of the dataset.
 pub const DATA_SCHEMA: &str = "ding-station-display.dataset";
 /// Format version of the dataset.
-pub const DATA_VERSION: u16 = 1;
+pub const DATA_VERSION: u16 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +56,25 @@ pub struct Departure {
     pub predicted_at: Option<Time>,
     /// Whether the trip is cancelled.
     pub cancelled: bool,
+    /// SWU's number of the vehicle that runs the trip, if SWU says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet: Option<u32>,
+    /// How that vehicle is driven; set by the browser from SWU's vehicle
+    /// list, never stored.
+    #[serde(skip)]
+    pub drive: Option<Drive>,
+}
+
+/// How a vehicle is driven, as far as SWU's list tells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Drive {
+    /// Only electric: trams and electric buses.
+    Electric,
+    /// A hybrid bus.
+    Hybrid,
+    /// A combustion engine only.
+    Combustion,
 }
 impl Departure {
     /// When the departure actually leaves: the live prediction if there is
@@ -104,6 +123,23 @@ pub struct Notice {
     pub body: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// What the last good answer for a stop was like.
+pub struct Answer {
+    /// Whether the fallback server (EFA-BW) answered because DING did not.
+    pub fallback: bool,
+    /// Rows left out as implausible.
+    pub rejected: u32,
+    /// Rows left out as repeats.
+    pub duplicates: u32,
+    /// Predictions ignored for being far from the timetable.
+    pub ignored_predictions: u32,
+    /// Rows that took SWU's time (the collector's; the app counts its own).
+    pub swu_merged: u32,
+    /// Lines the stop advertises (serving lines); none if not known.
+    pub serving_lines: Option<u32>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 /// The collector's DING requests for one stop.
 pub struct Pull {
@@ -123,6 +159,9 @@ pub struct Pull {
     pub consecutive_failures: u32,
     /// Error of the last attempt, if it failed.
     pub error: Option<String>,
+    /// What the last good answer was like.
+    #[serde(default)]
+    pub answer: Answer,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 /// Everything shown for one stop.
@@ -321,6 +360,8 @@ mod tests {
             planned_at: planned,
             predicted_at: None,
             cancelled: false,
+            fleet: None,
+            drive: None,
         };
         assert_eq!(departure.effective(), planned);
         departure.predicted_at = Some(planned + chrono::TimeDelta::minutes(3));
@@ -342,6 +383,8 @@ mod tests {
             planned_at: at(planned),
             predicted_at: predicted.map(at),
             cancelled: false,
+            fleet: None,
+            drive: None,
         };
         let mut rows = [
             row("delayed", 0, Some(8)), // leaves 17:08
@@ -377,6 +420,8 @@ mod tests {
                 planned_at: planned,
                 predicted_at: Some(planned + chrono::TimeDelta::seconds(seconds)),
                 cancelled: false,
+                fleet: None,
+                drive: None,
             }
             .delay_minutes()
             .unwrap()
@@ -386,7 +431,7 @@ mod tests {
         assert_eq!(delay(-40), -1);
         assert_eq!(delay(-60), -1);
         assert_eq!(delay(-61), -2);
-        // Late: to the nearest minute, as before.
+        // Late: to the nearest minute.
         assert_eq!(delay(29), 0);
         assert_eq!(delay(30), 1);
         assert_eq!(delay(241), 4);
@@ -404,6 +449,8 @@ mod tests {
             planned_at: at(planned),
             predicted_at: predicted.map(at),
             cancelled: false,
+            fleet: None,
+            drive: None,
         };
         let board = Board {
             id: "de:08421:1350".into(),

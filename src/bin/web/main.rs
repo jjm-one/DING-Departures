@@ -31,7 +31,7 @@ use ding_departures::{
 use serde::Deserialize;
 use std::{
     collections::VecDeque,
-    env, fs,
+    env,
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     path::PathBuf,
@@ -39,7 +39,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 /// Optional DNS-rebinding guard. Access control itself belongs to where the
@@ -81,7 +81,7 @@ struct CachedFrame {
 
 #[derive(Default)]
 struct Memory {
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Option<storage::FileStamp>,
     board: Option<Arc<Snapshot>>,
     frames: VecDeque<CachedFrame>,
     renders: u64,
@@ -116,12 +116,10 @@ impl Web {
     /// Loads a changed dataset and clears frames rendered from the previous snapshot.
     fn read(&self) -> std::sync::MutexGuard<'_, Memory> {
         let mut memory = self.cache.lock().unwrap_or_else(|error| error.into_inner());
-        let stamp = fs::metadata(&self.path)
-            .ok()
-            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+        let stamp = storage::FileStamp::of(&self.path);
         if stamp != memory.stamp {
             memory.board = stamp
-                .filter(|(_, size)| *size <= 8 * 1024 * 1024)
+                .filter(|stamp| stamp.len <= 8 * 1024 * 1024)
                 .and_then(|_| storage::snapshot(&self.path).ok())
                 .map(Arc::new);
             memory.stamp = stamp;
@@ -251,9 +249,9 @@ fn source_note(snapshot: Option<&ding_departures::model::Snapshot>) -> String {
 /// 128 random bits from the system, as hex.
 fn random_token() -> Result<String> {
     let mut bytes = [0u8; 16];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut bytes))
-        .context("reading /dev/urandom")?;
+    let filled = rustix::rand::getrandom(&mut bytes, rustix::rand::GetRandomFlags::empty())
+        .context("reading system randomness")?;
+    anyhow::ensure!(filled == bytes.len(), "short read of system randomness");
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
@@ -324,7 +322,7 @@ fn encode(frame: &render::Frame) -> Result<Vec<u8>> {
         let mut encoder = png::Encoder::new(&mut encoded, frame.width as u32, frame.height as u32);
         encoder.set_color(png::ColorType::Indexed);
         encoder.set_depth(png::BitDepth::Two);
-        encoder.set_palette(frame.colors().concat());
+        encoder.set_palette(frame.colors()[..3].concat());
         encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder.write_header()?;
         writer.write_image_data(&packed)?;
@@ -690,6 +688,14 @@ mod tests {
         ] {
             assert!(!hosts.permits(host), "{host}");
         }
+    }
+
+    #[test]
+    fn tokens_are_32_hex_digits_and_differ() {
+        let (a, b) = (random_token().unwrap(), random_token().unwrap());
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(a, b);
     }
 
     #[test]

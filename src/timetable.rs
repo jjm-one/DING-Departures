@@ -607,6 +607,8 @@ impl Schedule {
                     planned_at,
                     predicted_at: None,
                     cancelled: false,
+                    fleet: None,
+                    drive: None,
                 });
             }
         }
@@ -644,7 +646,7 @@ mod tests {
             exceptions: BTreeMap::new(),
         };
         let config =
-            crate::config::Settings::parse(br#"{"schema":"ding-departures.stations","version":1,"stations":[{"id":"de:08421:1019"}]}"#).unwrap();
+            crate::config::Settings::parse(br#"{"schema":"ding-departures.stations","version":2,"stations":[{"id":"de:08421:1019"}]}"#).unwrap();
         let now = "2026-12-11T23:10:00Z".parse().unwrap();
         assert_eq!(
             crate::model::clock(schedule.upcoming(&config.stations[0], now).1[0].planned_at),
@@ -839,7 +841,7 @@ mod tests {
         assert!(holiday.calendar.is_empty());
         // The same departures as the whole schedule within the window.
         let config = crate::config::Settings::parse(
-            br#"{"schema":"ding-departures.stations","version":1,"stations":[{"id":"de:08421:1350"}]}"#,
+            br#"{"schema":"ding-departures.stations","version":2,"stations":[{"id":"de:08421:1350"}]}"#,
         )
         .unwrap();
         let now = "2026-12-15T06:00:00Z".parse().unwrap();
@@ -905,7 +907,7 @@ mod tests {
         let stations = load_archive(sample_feed(), &ids).unwrap();
         let schedule = &stations["de:08421:1350"];
         let config =
-            crate::config::Settings::parse(br#"{"schema":"ding-departures.stations","version":1,"stations":[{"id":"de:08421:1350"}]}"#).unwrap();
+            crate::config::Settings::parse(br#"{"schema":"ding-departures.stations","version":2,"stations":[{"id":"de:08421:1350"}]}"#).unwrap();
         let station = &config.stations[0];
         let at = |text: &str| text.parse::<Time>().unwrap();
 

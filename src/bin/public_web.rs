@@ -8,7 +8,15 @@
 //! directly. Answers are passed on unchanged, cached per stop and query,
 //! and limited per client and in total.
 
+#[path = "public_web/api.rs"]
+mod api;
+#[path = "public_web/cache.rs"]
+mod cache;
+#[path = "public_web/timetable.rs"]
+mod timetable;
+
 use anyhow::{Context, Result, bail};
+use api::*;
 use axum::{
     Router,
     body::Bytes,
@@ -18,6 +26,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+#[cfg(test)]
+use cache::CACHE_BYTES;
+use cache::{Answer, Bucket, Budget, CACHE_ENTRIES, Cache};
 use chrono::{DateTime, Utc};
 use ding_departures::{config::Language, feed, health};
 use flate2::{Compression, write::GzEncoder};
@@ -31,10 +42,13 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
+use timetable::{Timetable, refresh_timetable, timetable};
 
 use tokio::sync::{Semaphore, watch};
 
 /// DING is asked for one stop at most this often, whatever the language.
+/// How long the fallback server is asked first once DING has failed.
+const FALLBACK_PREFERRED: Duration = Duration::from_secs(60);
 const STOP_FLOOR: Duration = Duration::from_secs(60);
 /// Departure answers stay fresh for a tier chosen by the stop's next
 /// departure (see `departures_ttl`); older ones are still served for this
@@ -42,8 +56,6 @@ const STOP_FLOOR: Duration = Duration::from_secs(60);
 const DEPARTURES_GRACE: Duration = Duration::from_secs(600);
 /// Stop finder answers rarely change.
 const STOPS_FRESH: Duration = Duration::from_secs(3600);
-const CACHE_ENTRIES: usize = 512;
-const CACHE_BYTES: usize = 16 * 1024 * 1024; // Per endpoint, plain and gzip combined.
 /// Requests to DING at once, and per minute in total.
 const UPSTREAM_PARALLEL: usize = 4;
 const UPSTREAM_PER_MINUTE: f64 = 90.0;
@@ -52,7 +64,9 @@ const CLIENT_BURST: f64 = 30.0;
 const CLIENT_PER_SECOND: f64 = 1.0;
 const CLIENTS_TRACKED: usize = 10_000;
 
-const SECURITY_HEADERS: [(&str, &str); 6] = [
+const SECURITY_HEADERS: [(&str, &str); 7] = [
+    // Ignored by browsers over plain HTTP; binds them to HTTPS behind the proxy.
+    ("strict-transport-security", "max-age=15552000"),
     (
         "content-security-policy",
         "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -73,37 +87,6 @@ struct Asset {
     plain: Bytes,
     gzip: Option<Bytes>,
     tag: String,
-}
-
-/// A DING answer, as received and gzipped.
-#[derive(Clone)]
-struct Answer {
-    at: Instant,
-    fetched_at: DateTime<Utc>,
-    plain: Bytes,
-    gzip: Bytes,
-    /// Served without asking DING for this long.
-    fresh_for: Duration,
-    /// Kept as a fallback for this long.
-    keep_for: Duration,
-}
-
-impl Answer {
-    fn fresh(&self) -> bool {
-        self.at.elapsed() < self.fresh_for
-    }
-
-    fn kept(&self) -> bool {
-        self.at.elapsed() < self.keep_for
-    }
-
-    /// Seconds until the answer goes stale: when a viewer should ask again.
-    fn refresh_after(&self) -> u64 {
-        self.fresh_for
-            .saturating_sub(self.at.elapsed())
-            .as_secs()
-            .max(1)
-    }
 }
 
 /// How long a departure answer stays fresh, by the time until the stop's
@@ -132,22 +115,25 @@ enum Endpoint {
 }
 
 impl Endpoint {
-    /// Freshness and fallback lifetime of an answer.
-    fn lifetimes(self, plain: &[u8], now: DateTime<Utc>) -> (Duration, Duration) {
+    /// Freshness and fallback lifetime of an answer, from its parsed JSON
+    /// (`None` where it did not parse).
+    fn lifetimes(
+        self,
+        payload: Option<&serde_json::Value>,
+        now: DateTime<Utc>,
+    ) -> (Duration, Duration) {
         match self {
             Self::Departures => {
-                let next = serde_json::from_slice::<serde_json::Value>(plain)
-                    .ok()
-                    .and_then(|payload| feed::next_departure(&payload, now))
+                let next = payload
+                    .and_then(|payload| feed::next_departure(payload, now))
                     .map(|at| at - now);
                 let fresh = departures_ttl(next);
                 (fresh, fresh + DEPARTURES_GRACE)
             }
             Self::Stops => (STOPS_FRESH, STOPS_FRESH),
             Self::Swu => {
-                let next = serde_json::from_slice::<serde_json::Value>(plain)
-                    .ok()
-                    .and_then(|payload| feed::swu::next_departure(&payload, now))
+                let next = payload
+                    .and_then(|payload| feed::swu::next_departure(payload, now))
                     .map(|at| at - now);
                 // An empty SWU answer ("no departures found") is more often
                 // a gap at SWU than a quiet stop: kept only for the minimum.
@@ -169,81 +155,7 @@ impl Endpoint {
     }
 }
 
-#[derive(Default)]
-struct Cache {
-    entries: HashMap<String, Answer>,
-    bytes: usize,
-}
-
-impl Cache {
-    /// Expires cache entries and releases their plain and gzip byte budget.
-    fn prune(&mut self) {
-        self.entries.retain(|_, answer| {
-            let keep = answer.kept();
-            if !keep {
-                self.bytes -= answer.plain.len() + answer.gzip.len();
-            }
-            keep
-        });
-    }
-
-    /// Evicts the oldest entries as needed to fit the cache byte and entry limits.
-    fn insert(&mut self, key: String, answer: Answer) {
-        self.prune();
-        let size = answer.plain.len() + answer.gzip.len();
-        if size > CACHE_BYTES {
-            return;
-        }
-        if let Some(old) = self.entries.remove(&key) {
-            self.bytes -= old.plain.len() + old.gzip.len();
-        }
-        while self.bytes + size > CACHE_BYTES || self.entries.len() >= CACHE_ENTRIES {
-            let Some(key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.at)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
-            if let Some(old) = self.entries.remove(&key) {
-                self.bytes -= old.plain.len() + old.gzip.len();
-            }
-        }
-        self.bytes += size;
-        self.entries.insert(key, answer);
-    }
-}
-
 type Pending = HashMap<(Endpoint, String), watch::Receiver<Option<Upstream>>>;
-
-/// A token bucket.
-#[derive(Clone, Copy)]
-struct Bucket {
-    tokens: f64,
-    at: Instant,
-}
-
-impl Bucket {
-    fn full(capacity: f64, now: Instant) -> Self {
-        Self {
-            tokens: capacity,
-            at: now,
-        }
-    }
-
-    fn take(&mut self, capacity: f64, per_second: f64, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * per_second).min(capacity);
-        self.at = now;
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
 
 /// Counters for `/api/status`.
 #[derive(Default, Serialize)]
@@ -267,6 +179,11 @@ struct Counters {
     ding_failures: u64,
     swu_requests: u64,
     swu_failures: u64,
+    /// Requests to the fallback server (EFA-BW), those that failed, and
+    /// answers it gave in place of DING.
+    fallback_requests: u64,
+    fallback_failures: u64,
+    fallback_answers: u64,
     /// DING's last response time and error.
     last_upstream_ms: Option<u64>,
     last_upstream_at: Option<DateTime<Utc>>,
@@ -284,10 +201,19 @@ struct Server {
     client: reqwest::Client,
     departures_url: String,
     stops_url: String,
+    /// The fallback EFA server's departure and stop finder addresses, asked
+    /// when DING fails; `None` with the fallback turned off.
+    fallback: Option<(String, String)>,
+    /// While DING is failing and the fallback answers, the fallback is asked
+    /// first until then; DING is probed again afterwards.
+    prefer_fallback_until: Mutex<Option<Instant>>,
     /// SWU's departures address; `None` with SWU turned off.
     swu_url: Option<String>,
     /// SWU's stop list address.
     swu_stops_url: Option<String>,
+    /// SWU's vehicle list, and the electric and hybrid vehicles in it.
+    swu_fleet_url: Option<String>,
+    swu_fleet: Mutex<std::collections::BTreeMap<u32, feed::swu::Drive>>,
     /// SWU stop numbers by DING stop ID; empty until read.
     swu_index: Mutex<std::collections::BTreeMap<String, u32>>,
     proxy: Proxy,
@@ -298,11 +224,9 @@ struct Server {
     /// When DING was last asked for each stop.
     asked: Mutex<HashMap<String, Instant>>,
     clients: Mutex<HashMap<IpAddr, Bucket>>,
-    upstream: Mutex<Bucket>,
-    backoff_until: Mutex<Option<Instant>>,
+    ding_budget: Budget,
     /// SWU's own budget and wait, apart from DING's.
-    swu_upstream: Mutex<Bucket>,
-    swu_backoff_until: Mutex<Option<Instant>>,
+    swu_budget: Budget,
     slots: Arc<Semaphore>,
     counters: Mutex<Counters>,
     /// Distinct clients, access log, and metrics.
@@ -555,18 +479,33 @@ impl Sources {
         match (endpoint, result) {
             (Endpoint::Swu, Err((message, _))) => self.health.swu.failure(now, message),
             (Endpoint::Swu, Ok(body)) => {
-                let rows = serde_json::from_slice::<serde_json::Value>(body)
-                    .ok()
-                    .and_then(|payload| {
-                        payload["StopPassage"]["DepartureData"]
-                            .as_array()
-                            .map(Vec::len)
-                    })
-                    .unwrap_or(0);
-                self.health.swu_answer(rows, now);
+                let payload = serde_json::from_slice::<serde_json::Value>(body).ok();
+                self.record_answer(endpoint, payload.as_ref(), now);
             }
             (_, Ok(_)) => self.health.ding.success(now),
             (_, Err((message, _))) => self.health.ding.failure(now, message),
+        }
+    }
+
+    /// Records an answer from DING that was no departure list.
+    fn record_failure(&mut self, now: DateTime<Utc>, message: &str) {
+        self.health.ding.failure(now, message);
+    }
+
+    /// Records a successful answer whose JSON is already parsed.
+    fn record_answer(
+        &mut self,
+        endpoint: Endpoint,
+        payload: Option<&serde_json::Value>,
+        now: DateTime<Utc>,
+    ) {
+        if endpoint == Endpoint::Swu {
+            let rows = payload
+                .and_then(|payload| payload["StopPassage"]["DepartureData"].as_array())
+                .map_or(0, Vec::len);
+            self.health.swu_answer(rows, now);
+        } else {
+            self.health.ding.success(now);
         }
     }
 
@@ -728,10 +667,11 @@ impl Server {
         }
     }
 
-    fn backoff(&self, endpoint: Endpoint) -> &Mutex<Option<Instant>> {
+    /// The request budget and backoff of the source that answers `endpoint`.
+    fn budget(&self, endpoint: Endpoint) -> &Budget {
         match endpoint {
-            Endpoint::Swu => &self.swu_backoff_until,
-            _ => &self.backoff_until,
+            Endpoint::Swu => &self.swu_budget,
+            _ => &self.ding_budget,
         }
     }
 
@@ -751,7 +691,7 @@ impl Server {
             return Ok(receiver.clone());
         }
         let now = Instant::now();
-        if let Some(until) = *lock(self.backoff(endpoint))
+        if let Some(until) = *lock(&self.budget(endpoint).backoff_until)
             && until > now
         {
             return Err(Upstream::Busy((until - now).as_secs() + 1));
@@ -781,11 +721,11 @@ impl Server {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Upstream::Busy(1))?;
-        let budget = match endpoint {
-            Endpoint::Swu => &self.swu_upstream,
-            _ => &self.upstream,
-        };
-        if !lock(budget).take(UPSTREAM_PER_MINUTE, UPSTREAM_PER_MINUTE / 60.0, now) {
+        if !lock(&self.budget(endpoint).bucket).take(
+            UPSTREAM_PER_MINUTE,
+            UPSTREAM_PER_MINUTE / 60.0,
+            now,
+        ) {
             return Err(Upstream::Busy(2));
         }
         if let Some(stop) = stop {
@@ -812,7 +752,7 @@ impl Server {
                 .iter()
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect();
-            let result = server.ask(endpoint, url, &query).await;
+            let result = server.ask_with_fallback(endpoint, url, &query).await;
             if let Upstream::Answer(answer) = &result {
                 lock(server.cache(endpoint)).insert(key.1.clone(), answer.clone());
             }
@@ -839,16 +779,72 @@ impl Server {
         }
     }
 
+    /// Asks DING, and the fallback server when DING fails or while it is
+    /// known to be failing; the fallback's answers are not DING's health.
+    async fn ask_with_fallback(
+        &self,
+        endpoint: Endpoint,
+        url: &str,
+        query: &[(&str, &str)],
+    ) -> Upstream {
+        let fallback = match (&self.fallback, endpoint) {
+            (Some((departures, _)), Endpoint::Departures) => Some(departures.as_str()),
+            (Some((_, stops)), Endpoint::Stops) => Some(stops.as_str()),
+            _ => None,
+        };
+        let Some(fallback) = fallback else {
+            return self.ask(endpoint, url, query, false).await;
+        };
+        let preferred =
+            lock(&self.prefer_fallback_until).is_some_and(|until| until > Instant::now());
+        if preferred {
+            let backup = self.ask(endpoint, fallback, query, true).await;
+            if matches!(backup, Upstream::Answer(_)) {
+                lock(&self.counters).fallback_answers += 1;
+                return backup;
+            }
+            return self.ask(endpoint, url, query, false).await;
+        }
+        let result = self.ask(endpoint, url, query, false).await;
+        if !matches!(result, Upstream::Failed(..)) {
+            return result;
+        }
+        let backup = self.ask(endpoint, fallback, query, true).await;
+        if matches!(backup, Upstream::Answer(_)) {
+            lock(&self.counters).fallback_answers += 1;
+            *lock(&self.prefer_fallback_until) = Some(Instant::now() + FALLBACK_PREFERRED);
+            return backup;
+        }
+        result
+    }
+
     /// Measures an upstream attempt, encodes the answer, and records the relay backoff.
-    async fn ask(&self, endpoint: Endpoint, url: &str, query: &[(&str, &str)]) -> Upstream {
+    /// With `fallback`, it is the fallback server that is asked: counted apart
+    /// and no part of DING's health or backoff.
+    async fn ask(
+        &self,
+        endpoint: Endpoint,
+        url: &str,
+        query: &[(&str, &str)],
+        fallback: bool,
+    ) -> Upstream {
         let started = Instant::now();
-        let result = self.fetch(endpoint.source(), url, query, feed::LIMIT).await;
+        let name = if fallback {
+            "EFA-BW"
+        } else {
+            endpoint.source()
+        };
+        let result = self.fetch(name, url, query, feed::LIMIT).await;
         let elapsed = started.elapsed().as_millis() as u64;
         {
             let mut counters = lock(&self.counters);
             let counters = &mut *counters;
             counters.upstream_requests += 1;
             let (requests, failures) = match endpoint {
+                _ if fallback => (
+                    &mut counters.fallback_requests,
+                    &mut counters.fallback_failures,
+                ),
                 Endpoint::Swu => (&mut counters.swu_requests, &mut counters.swu_failures),
                 _ => (&mut counters.ding_requests, &mut counters.ding_failures),
             };
@@ -864,25 +860,58 @@ impl Server {
                 counters.last_upstream_at = Some(Utc::now());
             }
         }
-        lock(&self.usage).upstream(endpoint.source(), result.is_ok(), elapsed);
-        lock(&self.sources).record(endpoint, &result, Utc::now());
+        if !fallback {
+            lock(&self.usage).upstream(endpoint.source(), result.is_ok(), elapsed);
+        }
+        if result.is_err() && !fallback {
+            lock(&self.sources).record(endpoint, &result, Utc::now());
+        }
         match result {
             Ok(plain) => {
                 let fetched_at = Utc::now();
+                // Parsed once, off the async threads, for the lifetimes and
+                // the source health.
                 match tokio::task::spawn_blocking(move || {
-                    let (fresh_for, keep_for) = endpoint.lifetimes(&plain, fetched_at);
-                    Answer {
+                    let payload = (endpoint != Endpoint::Stops)
+                        .then(|| serde_json::from_slice::<serde_json::Value>(&plain).ok())
+                        .flatten();
+                    let (fresh_for, keep_for) = endpoint.lifetimes(payload.as_ref(), fetched_at);
+                    let answer = Answer {
                         at: Instant::now(),
                         fetched_at,
                         gzip: gzip(&plain),
                         plain,
                         fresh_for,
                         keep_for,
-                    }
+                    };
+                    (answer, payload)
                 })
                 .await
                 {
-                    Ok(answer) => Upstream::Answer(answer),
+                    // An answer without a departure list is no answer.
+                    Ok((_, payload))
+                        if endpoint == Endpoint::Departures
+                            && !payload
+                                .as_ref()
+                                .is_some_and(|payload| payload["stopEvents"].is_array()) =>
+                    {
+                        let message = format!("{name} answer was not a departure list");
+                        if !fallback {
+                            lock(&self.sources).record_failure(Utc::now(), &message);
+                            self.note_failure(endpoint, &message);
+                        }
+                        Upstream::Failed(message, 30)
+                    }
+                    Ok((answer, payload)) => {
+                        if !fallback {
+                            lock(&self.sources).record_answer(
+                                endpoint,
+                                payload.as_ref(),
+                                Utc::now(),
+                            );
+                        }
+                        Upstream::Answer(answer)
+                    }
                     Err(_) => Upstream::Failed(
                         format!("Could not encode {} response", endpoint.source()),
                         30,
@@ -891,8 +920,8 @@ impl Server {
             }
             Err((message, retry)) => {
                 let deadline = {
-                    let mut until = lock(self.backoff(endpoint));
-                    if let Some(retry) = retry {
+                    let mut until = lock(&self.budget(endpoint).backoff_until);
+                    if let Some(retry) = retry.filter(|_| !fallback) {
                         *until = (*until).max(Some(Instant::now() + retry));
                     }
                     *until
@@ -900,7 +929,9 @@ impl Server {
                 let wait = deadline
                     .and_then(|until| until.checked_duration_since(Instant::now()))
                     .map_or(30, |left| left.as_secs() + 1);
-                self.note_failure(endpoint, &message);
+                if !fallback {
+                    self.note_failure(endpoint, &message);
+                }
                 Upstream::Failed(message, wait)
             }
         }
@@ -954,745 +985,6 @@ impl Server {
             return Err((format!("{source} answered without JSON"), None));
         }
         Ok(body.into())
-    }
-}
-
-#[derive(Deserialize)]
-struct StopQuery {
-    stop: Option<String>,
-    /// `de` (the default) or `en`: the language DING is asked for.
-    lang: Option<String>,
-}
-
-/// The language a request asks for: `en`, or `de` for anything else.
-fn language(lang: Option<&str>) -> Language {
-    match lang {
-        Some("en") => Language::En,
-        _ => Language::De,
-    }
-}
-
-/// Whether `id` looks like a DING stop ID (`de:08421:1202`).
-fn valid_stop(id: &str) -> bool {
-    (3..=80).contains(&id.len())
-        && id.contains(':')
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b":_-".contains(&byte))
-}
-
-/// Returns a fresh departure answer or tries the relay with stale data as fallback.
-async fn departures(
-    State(server): State<Arc<Server>>,
-    Query(query): Query<StopQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let Some(stop) = query.stop.filter(|stop| valid_stop(stop)) else {
-        return failure(StatusCode::BAD_REQUEST, "Invalid stop", None);
-    };
-    let language = language(query.lang.as_deref());
-    // Answers differ by language, so each has its own cache entry.
-    let key = format!("{}:{stop}", feed::language_code(language));
-    let (cached, other) = {
-        let cache = lock(&server.departures);
-        let other = format!("{}:{stop}", language.pick("en", "de"));
-        (
-            cache.entries.get(&key).cloned(),
-            cache.entries.get(&other).cloned(),
-        )
-    };
-    if let Some(answer) = cached.as_ref().filter(|answer| answer.fresh()) {
-        lock(&server.counters).cache_hits += 1;
-        return json_answer(answer, &headers, Outcome::Hit, answer.refresh_after());
-    }
-    // Without a fresh answer: the last one in this language, or else the
-    // stop's answer in the other language, until DING may be asked again.
-    let stale = |server: &Server, retry: u64, message: &str| match cached
-        .as_ref()
-        .filter(|answer| answer.kept())
-        .or(other.as_ref().filter(|answer| answer.kept()))
-    {
-        Some(answer) => {
-            lock(&server.counters).stale_answers += 1;
-            json_answer(answer, &headers, Outcome::Stale, retry)
-        }
-        None => failure(StatusCode::SERVICE_UNAVAILABLE, message, Some(retry)),
-    };
-    match server
-        .relay(
-            Endpoint::Departures,
-            key,
-            &feed::departures_query(&stop, language),
-        )
-        .await
-    {
-        Upstream::Answer(answer) => {
-            json_answer(&answer, &headers, Outcome::Fetched, answer.refresh_after())
-        }
-        Upstream::Busy(retry) => stale(&server, retry, "DING is busy; try again shortly"),
-        Upstream::Throttled(retry) => {
-            stale(&server, retry, "Stop was just asked for; try again shortly")
-        }
-        Upstream::Failed(message, retry) => stale(&server, retry, &message),
-    }
-}
-
-/// SWU's live departures for a DING stop, for the app to lay over DING's
-/// times. 404 for stops SWU does not serve.
-async fn swu(
-    State(server): State<Arc<Server>>,
-    Query(query): Query<StopQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let Some(stop) = query.stop.filter(|stop| valid_stop(stop)) else {
-        return failure(StatusCode::BAD_REQUEST, "Invalid stop", None);
-    };
-    let number = server.swu_url.as_ref().and_then(|_| {
-        let index = lock(&server.swu_index);
-        feed::swu::stop_number(&stop, Some(&index))
-    });
-    let Some(number) = number else {
-        return failure(StatusCode::NOT_FOUND, "No SWU data for this stop", None);
-    };
-    let cached = lock(&server.swu).entries.get(&stop).cloned();
-    if let Some(answer) = cached.as_ref().filter(|answer| answer.fresh()) {
-        lock(&server.counters).cache_hits += 1;
-        return json_answer(answer, &headers, Outcome::Hit, answer.refresh_after());
-    }
-    // While SWU has no live data anywhere, one request per pause is enough.
-    if let Some(retry) = lock(&server.sources).swu_pause(Utc::now()) {
-        return failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "SWU has no live data at the moment",
-            Some(retry),
-        );
-    }
-    let stale = |server: &Server, retry: u64, message: &str| match cached
-        .as_ref()
-        .filter(|answer| answer.kept())
-    {
-        Some(answer) => {
-            lock(&server.counters).stale_answers += 1;
-            json_answer(answer, &headers, Outcome::Stale, retry)
-        }
-        None => failure(StatusCode::SERVICE_UNAVAILABLE, message, Some(retry)),
-    };
-    let number = number.to_string();
-    let limit = feed::swu::LIMIT.to_string();
-    match server
-        .relay(
-            Endpoint::Swu,
-            stop,
-            &[("StopNumber", &number), ("Limit", &limit)],
-        )
-        .await
-    {
-        Upstream::Answer(answer) => {
-            json_answer(&answer, &headers, Outcome::Fetched, answer.refresh_after())
-        }
-        Upstream::Busy(retry) => stale(&server, retry, "SWU is busy; try again shortly"),
-        Upstream::Throttled(retry) => {
-            stale(&server, retry, "Stop was just asked for; try again shortly")
-        }
-        Upstream::Failed(message, retry) => stale(&server, retry, &message),
-    }
-}
-
-/// Checks DING and SWU every `every` seconds: DING with a stop search when
-/// no request reached it meanwhile, SWU with its vehicle list, which shows
-/// how many vehicles are on a trip.
-async fn check_sources(server: std::sync::Weak<Server>, every: u64) {
-    let every = Duration::from_secs(every);
-    loop {
-        tokio::time::sleep(every).await;
-        let Some(server) = server.upgrade() else {
-            break;
-        };
-        let now = Utc::now();
-        let quiet = {
-            let sources = lock(&server.sources);
-            let last = sources
-                .health
-                .ding
-                .last_ok
-                .max(sources.health.ding.last_failure);
-            last.is_none_or(|last| (now - last).to_std().unwrap_or_default() >= every)
-        };
-        if quiet {
-            let result = server
-                .fetch(
-                    "DING",
-                    &server.stops_url,
-                    &feed::stops_query("Ulm Hauptbahnhof", Language::De),
-                    feed::LIMIT,
-                )
-                .await;
-            lock(&server.sources).record(Endpoint::Stops, &result, Utc::now());
-        }
-        if let Some(departures) = &server.swu_url {
-            let url = departures.replace(feed::swu::DEPARTURES_PATH, "/vehicle/trip/Trip");
-            let result = server
-                .fetch("SWU", &url, &[], feed::swu::RESPONSE_LIMIT)
-                .await;
-            let mut sources = lock(&server.sources);
-            match result {
-                Ok(body) => {
-                    sources.swu_vehicles = serde_json::from_slice::<serde_json::Value>(&body)
-                        .ok()
-                        .and_then(|payload| {
-                            ding_departures::monitor::swu_vehicles_on_trips(&payload)
-                        });
-                    sources.swu_vehicles_at = Some(Utc::now());
-                }
-                Err((message, _)) => sources.health.swu.failure(Utc::now(), &message),
-            }
-        }
-    }
-}
-
-/// Reads SWU's stop list daily (hourly after a failure), so Neu-Ulm and
-/// other stops map to SWU's numbers. Until then the DING number is used.
-async fn refresh_swu_index(server: std::sync::Weak<Server>) {
-    loop {
-        let Some(strong) = server.upgrade() else {
-            break;
-        };
-        let Some(url) = strong.swu_stops_url.clone() else {
-            break;
-        };
-        let result = strong
-            .fetch("SWU", &url, &[], feed::swu::RESPONSE_LIMIT)
-            .await
-            .ok()
-            .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
-            .map(|payload| feed::swu::stop_index(&payload))
-            .filter(|index| !index.is_empty());
-        let wait = match result {
-            Some(index) => {
-                eprintln!("SWU stop list: {} stops", index.len());
-                *lock(&strong.swu_index) = index;
-                24 * 3600
-            }
-            None => {
-                eprintln!("SWU stop list unavailable; using DING stop numbers");
-                3600
-            }
-        };
-        drop(strong);
-        tokio::time::sleep(Duration::from_secs(wait)).await;
-    }
-}
-
-#[derive(Deserialize)]
-struct SearchQuery {
-    q: Option<String>,
-    /// `de` (the default) or `en`.
-    lang: Option<String>,
-}
-
-/// Normalizes stop search input and shares results by language and query.
-async fn stops(
-    State(server): State<Arc<Server>>,
-    Query(query): Query<SearchQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let name: String = query
-        .q
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let length = name.chars().count();
-    if !(2..=60).contains(&length) || name.chars().any(char::is_control) {
-        return failure(StatusCode::BAD_REQUEST, "Search for 2–60 characters", None);
-    }
-    let language = language(query.lang.as_deref());
-    let key = format!("{}:{}", feed::language_code(language), name.to_lowercase());
-    if let Some(answer) = lock(&server.stops)
-        .entries
-        .get(&key)
-        .filter(|answer| answer.fresh())
-        .cloned()
-    {
-        lock(&server.counters).cache_hits += 1;
-        return json_answer(&answer, &headers, Outcome::Hit, answer.refresh_after());
-    }
-    match server
-        .relay(Endpoint::Stops, key, &feed::stops_query(&name, language))
-        .await
-    {
-        Upstream::Answer(answer) => {
-            json_answer(&answer, &headers, Outcome::Fetched, answer.refresh_after())
-        }
-        Upstream::Busy(retry) | Upstream::Throttled(retry) => failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "DING is busy; try again shortly",
-            Some(retry),
-        ),
-        Upstream::Failed(message, retry) => failure(StatusCode::BAD_GATEWAY, &message, Some(retry)),
-    }
-}
-
-/// Aggregates for the public diagnostics: counts only, no IDs or addresses.
-fn usage_summary(usage: &ding_departures::usage::Usage) -> serde_json::Value {
-    let distinct: serde_json::Map<_, _> = usage
-        .distinct(Utc::now())
-        .into_iter()
-        .map(|(span, count)| (span.to_owned(), count.into()))
-        .collect();
-    let last = usage.last.as_ref().map(|window| {
-        serde_json::json!({
-            "started_at": window.started_at,
-            "ended_at": window.ended_at,
-            "requests": window.requests,
-            "clients": window.clients,
-            "per_client": window.per_client,
-            "cache_hits": window.cache_hits,
-            "stale": window.stale,
-            "rate_limited": window.rate_limited,
-            "server_errors": window.server_errors,
-            "ding_requests": window.ding_requests,
-            "swu_requests": window.swu_requests,
-            "mean_ms": window.mean_ms,
-        })
-    });
-    serde_json::json!({ "distinct_clients": distinct, "last_window": last })
-}
-
-async fn status(State(server): State<Arc<Server>>) -> Response {
-    let counters = serde_json::to_value(&*lock(&server.counters)).unwrap_or_default();
-    let left = |until: &Mutex<Option<Instant>>| {
-        lock(until)
-            .and_then(|until| until.checked_duration_since(Instant::now()))
-            .map(|left| left.as_secs())
-    };
-    let backoff = left(&server.backoff_until);
-    let swu_backoff = left(&server.swu_backoff_until);
-    let sources = {
-        let sources = lock(&server.sources);
-        serde_json::json!({
-            "ding": sources.health.ding,
-            "swu": sources.health.swu,
-            "swu_vehicles_on_trips": sources.swu_vehicles,
-            "swu_vehicles_checked_at": sources.swu_vehicles_at,
-            "swu_paused_seconds": sources.swu_pause(Utc::now()),
-        })
-    };
-    let body = serde_json::json!({
-        "api_version": ding_departures::http_api::VERSION_V1,
-        "service": "public-web",
-        "version": env!("CARGO_PKG_VERSION"),
-        "started_at": server.started_at,
-        "uptime_seconds": server.started.elapsed().as_secs(),
-        "now": Utc::now(),
-        "cached_stops": lock(&server.departures).entries.len(),
-        "cached_searches": lock(&server.stops).entries.len(),
-        "clients_tracked": lock(&server.clients).len(),
-        "upstream_in_flight": UPSTREAM_PARALLEL - server.slots.available_permits(),
-        "upstream_backoff_seconds": backoff,
-        "swu_backoff_seconds": swu_backoff,
-        "swu_enabled": server.swu_url.is_some(),
-        "swu_stops_known": lock(&server.swu_index).len(),
-        "cached_swu_stops": lock(&server.swu).entries.len(),
-        "limits": {
-            "departures_fresh_seconds": [60, 2 * 60, 5 * 60, 15 * 60],
-            "stop_floor_seconds": STOP_FLOOR.as_secs(),
-            "upstream_per_minute": UPSTREAM_PER_MINUTE,
-            "client_burst": CLIENT_BURST,
-            "client_per_second": CLIENT_PER_SECOND,
-        },
-        "counters": counters,
-        "usage": usage_summary(&lock(&server.usage)),
-        "sources": sources,
-        "timetable": server.timetable.as_ref().map(Timetable::report),
-    });
-    ([(header::CACHE_CONTROL, "no-store")], axum::Json(body)).into_response()
-}
-
-// ---------------------------------------------------------------------------
-// The offline timetable
-
-/// Days of timetable a stop's answer covers, from yesterday.
-const TIMETABLE_DAYS: i64 = 15;
-/// Stop timetables kept in memory.
-const TIMETABLE_STOPS: usize = 300;
-/// How long a stop's timetable is served before it is read again: it
-/// covers whole days, so a day's worth is fine.
-const TIMETABLE_FRESH: Duration = Duration::from_secs(6 * 3600);
-
-/// NVBW's GTFS archive on disk, checked daily, and the stop timetables
-/// read from it when the app asks.
-struct Timetable {
-    url: String,
-    archive: PathBuf,
-    meta_path: PathBuf,
-    state: Mutex<TimetableState>,
-    /// One stop is read from the archive at a time: each read goes through
-    /// all of it.
-    reading: Semaphore,
-}
-
-/// What is known about the archive, kept next to it.
-#[derive(Clone, Default, Deserialize, Serialize)]
-struct TimetableMeta {
-    etag: Option<String>,
-    modified: Option<String>,
-    checked_at: Option<DateTime<Utc>>,
-    downloaded_at: Option<DateTime<Utc>>,
-    bytes: Option<u64>,
-}
-
-#[derive(Default)]
-struct TimetableState {
-    meta: TimetableMeta,
-    /// Whether an archive is on disk.
-    available: bool,
-    /// Counts archive changes, so answers read from an older one go.
-    generation: u64,
-    error: Option<String>,
-    failures: u32,
-    /// Stop answers: `None` when the stop is not in the timetable.
-    stops: HashMap<String, (u64, Option<Answer>)>,
-    reads: u64,
-    last_read_ms: Option<u64>,
-}
-
-impl Timetable {
-    fn from_env(data: Option<&Path>) -> Option<Self> {
-        let url = env::var("PUBLIC_WEB_TIMETABLE").unwrap_or_default();
-        let url = match url.trim() {
-            "off" => return None,
-            "" => ding_departures::timetable::GTFS_URL.to_owned(),
-            url => url.to_owned(),
-        };
-        let directory = data?.join("timetable");
-        if let Err(error) = fs::create_dir_all(&directory) {
-            eprintln!(
-                "Offline timetable off: cannot use {}: {error}",
-                directory.display()
-            );
-            return None;
-        }
-        let archive = directory.join("gtfs.zip");
-        let meta_path = directory.join("gtfs.json");
-        let meta: TimetableMeta = fs::read(&meta_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        let available = archive.is_file();
-        Some(Self {
-            url,
-            archive,
-            meta_path,
-            state: Mutex::new(TimetableState {
-                meta: if available {
-                    meta
-                } else {
-                    TimetableMeta::default()
-                },
-                available,
-                ..TimetableState::default()
-            }),
-            reading: Semaphore::new(1),
-        })
-    }
-
-    fn report(&self) -> serde_json::Value {
-        let state = lock(&self.state);
-        serde_json::json!({
-            "available": state.available,
-            "checked_at": state.meta.checked_at,
-            "downloaded_at": state.meta.downloaded_at,
-            "bytes": state.meta.bytes,
-            "error": state.error,
-            "cached_stops": state.stops.len(),
-            "reads": state.reads,
-            "last_read_ms": state.last_read_ms,
-        })
-    }
-
-    /// Asks NVBW for a newer archive; returns whether it changed.
-    async fn update(&self) -> Result<bool> {
-        let (etag, modified) = {
-            let state = lock(&self.state);
-            (state.meta.etag.clone(), state.meta.modified.clone())
-        };
-        let client = reqwest::Client::builder()
-            .user_agent(concat!(
-                env!("CARGO_PKG_NAME"),
-                "-public-web/",
-                env!("CARGO_PKG_VERSION")
-            ))
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(30 * 60))
-            .build()?;
-        let mut request = client.get(&self.url);
-        if let Some(etag) = &etag {
-            request = request.header(header::IF_NONE_MATCH, etag);
-        }
-        if let Some(modified) = &modified {
-            request = request.header(header::IF_MODIFIED_SINCE, modified);
-        }
-        let mut response = request.send().await.context("asking for the timetable")?;
-        let now = Utc::now();
-        if response.status() == StatusCode::NOT_MODIFIED && lock(&self.state).available {
-            let meta = {
-                let mut state = lock(&self.state);
-                state.meta.checked_at = Some(now);
-                state.meta.clone()
-            };
-            let _ = fs::write(&self.meta_path, serde_json::to_vec(&meta)?);
-            return Ok(false);
-        }
-        let response_status = response.status();
-        if !response_status.is_success() {
-            bail!("timetable download answered {response_status}");
-        }
-        let header_text = |name| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|value: &HeaderValue| value.to_str().ok())
-                .map(str::to_owned)
-        };
-        let (etag, modified) = (
-            header_text(header::ETAG),
-            header_text(header::LAST_MODIFIED),
-        );
-        let download = self.archive.with_extension("download");
-        let mut file = fs::File::create(&download)?;
-        let mut bytes = 0u64;
-        let written: Result<()> = async {
-            while let Some(chunk) = response.chunk().await? {
-                bytes += chunk.len() as u64;
-                if bytes > ding_departures::timetable::ARCHIVE_LIMIT {
-                    bail!("timetable archive larger than allowed");
-                }
-                file.write_all(&chunk)?;
-            }
-            file.sync_all()?;
-            Ok(())
-        }
-        .await;
-        drop(file);
-        let checked = match written {
-            Ok(()) => {
-                let path = download.clone();
-                tokio::task::spawn_blocking(move || -> Result<()> {
-                    zip::ZipArchive::new(fs::File::open(path)?)
-                        .context("the timetable is no zip archive")?;
-                    Ok(())
-                })
-                .await
-                .context("checking the timetable")
-                .and_then(|checked| checked)
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = checked {
-            let _ = fs::remove_file(&download);
-            return Err(error);
-        }
-        // Readers hold the permit while they read the old archive.
-        let _permit = self.reading.acquire().await?;
-        fs::rename(&download, &self.archive)?;
-        let meta = {
-            let mut state = lock(&self.state);
-            state.meta = TimetableMeta {
-                etag,
-                modified,
-                checked_at: Some(now),
-                downloaded_at: Some(now),
-                bytes: Some(bytes),
-            };
-            state.available = true;
-            state.generation += 1;
-            state.stops.clear();
-            state.meta.clone()
-        };
-        let _ = fs::write(&self.meta_path, serde_json::to_vec(&meta)?);
-        Ok(true)
-    }
-}
-
-/// Keeps the archive current: checked at start when older than a day, then
-/// daily; failed checks are retried after 5, 10, 20 … minutes, up to an
-/// hour.
-async fn refresh_timetable(weak: std::sync::Weak<Server>) {
-    const DAY: Duration = Duration::from_secs(24 * 3600);
-    loop {
-        let Some(server) = weak.upgrade() else { return };
-        let Some(timetable) = server.timetable.as_ref() else {
-            return;
-        };
-        let checked = lock(&timetable.state).meta.checked_at;
-        let age = checked
-            .and_then(|at| (Utc::now() - at).to_std().ok())
-            .unwrap_or(DAY);
-        let wait = if age >= DAY || !lock(&timetable.state).available {
-            match timetable.update().await {
-                Ok(changed) => {
-                    let mut state = lock(&timetable.state);
-                    state.error = None;
-                    state.failures = 0;
-                    eprintln!(
-                        "Offline timetable {}",
-                        if changed { "downloaded" } else { "unchanged" }
-                    );
-                    DAY
-                }
-                Err(error) => {
-                    let mut state = lock(&timetable.state);
-                    state.failures = state.failures.saturating_add(1);
-                    state.error = Some(format!("{error:#}"));
-                    eprintln!("Offline timetable: {error:#}");
-                    Duration::from_secs(
-                        (300u64 << state.failures.saturating_sub(1).min(4)).min(3600),
-                    )
-                }
-            }
-        } else {
-            DAY - age
-        };
-        drop(server);
-        // Woken at least hourly, so clock jumps are noticed.
-        tokio::time::sleep(wait.min(Duration::from_secs(3600))).await;
-    }
-}
-
-/// `/api/v1/timetable?stop=…`: a stop's timetable for the next two weeks,
-/// for the app to show when neither DING nor this server answers.
-async fn timetable(
-    State(server): State<Arc<Server>>,
-    Query(query): Query<StopQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let Some(stop) = query.stop.filter(|stop| valid_stop(stop)) else {
-        return failure(StatusCode::BAD_REQUEST, "Invalid stop", None);
-    };
-    let Some(timetable) = server.timetable.as_ref() else {
-        return failure(
-            StatusCode::NOT_FOUND,
-            "No offline timetable on this server",
-            None,
-        );
-    };
-    let cached = |timetable: &Timetable| {
-        let state = lock(&timetable.state);
-        if !state.available {
-            return Err(());
-        }
-        Ok(state
-            .stops
-            .get(&stop)
-            .filter(|(generation, answer)| {
-                *generation == state.generation
-                    && answer.as_ref().is_none_or(|answer| answer.fresh())
-            })
-            .map(|(_, answer)| answer.clone()))
-    };
-    let not_found = || failure(StatusCode::NOT_FOUND, "Stop not in the timetable", None);
-    match cached(timetable) {
-        Err(()) => {
-            return failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "The offline timetable is not loaded yet",
-                Some(600),
-            );
-        }
-        Ok(Some(Some(answer))) => {
-            return json_answer(&answer, &headers, Outcome::Hit, answer.refresh_after());
-        }
-        Ok(Some(None)) => return not_found(),
-        Ok(None) => {}
-    }
-    let Ok(_permit) = timetable.reading.acquire().await else {
-        return failure(StatusCode::SERVICE_UNAVAILABLE, "Shutting down", Some(60));
-    };
-    // Another request may have read it meanwhile.
-    match cached(timetable) {
-        Ok(Some(Some(answer))) => {
-            return json_answer(&answer, &headers, Outcome::Hit, answer.refresh_after());
-        }
-        Ok(Some(None)) => return not_found(),
-        _ => {}
-    }
-    let generation = lock(&timetable.state).generation;
-    let path = timetable.archive.clone();
-    let id = stop.clone();
-    let started = Instant::now();
-    let read = tokio::task::spawn_blocking(move || {
-        let file = std::io::BufReader::new(fs::File::open(path)?);
-        let mut schedules =
-            ding_departures::timetable::load_archive(file, std::slice::from_ref(&id))?;
-        Ok::<_, anyhow::Error>(schedules.remove(&id))
-    })
-    .await;
-    let elapsed = started.elapsed().as_millis() as u64;
-    let schedule = match read {
-        Ok(Ok(schedule)) => schedule,
-        Ok(Err(error)) => {
-            eprintln!("Offline timetable for {stop}: {error:#}");
-            return failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Cannot read the offline timetable",
-                Some(600),
-            );
-        }
-        Err(error) => {
-            eprintln!("Offline timetable for {stop}: {error}");
-            return failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Cannot read the offline timetable",
-                Some(600),
-            );
-        }
-    };
-    let now = Utc::now();
-    let answer = schedule.map(|schedule| {
-        let today = now.with_timezone(&chrono_tz::Europe::Berlin).date_naive();
-        let from = today - chrono::TimeDelta::days(1);
-        let to = from + chrono::TimeDelta::days(TIMETABLE_DAYS - 1);
-        let body = serde_json::json!({
-            "api_version": ding_departures::http_api::VERSION_V1,
-            "stop": stop,
-            "generated_at": now,
-            "from": from,
-            "to": to,
-            "schedule": schedule.window(from, to),
-        });
-        let plain: Bytes = serde_json::to_vec(&body).unwrap_or_default().into();
-        Answer {
-            at: Instant::now(),
-            fetched_at: now,
-            gzip: gzip(&plain),
-            plain,
-            fresh_for: TIMETABLE_FRESH,
-            keep_for: TIMETABLE_FRESH,
-        }
-    });
-    {
-        let mut state = lock(&timetable.state);
-        state.reads += 1;
-        state.last_read_ms = Some(elapsed);
-        if state.generation == generation {
-            if state.stops.len() >= TIMETABLE_STOPS
-                && let Some(oldest) = state
-                    .stops
-                    .iter()
-                    .min_by_key(|(_, (_, answer))| answer.as_ref().map(|answer| answer.at))
-                    .map(|(key, _)| key.clone())
-            {
-                state.stops.remove(&oldest);
-            }
-            state
-                .stops
-                .insert(stop.clone(), (generation, answer.clone()));
-        }
-    }
-    match answer {
-        Some(answer) => json_answer(&answer, &headers, Outcome::Fetched, answer.refresh_after()),
-        None => not_found(),
     }
 }
 
@@ -1825,6 +1117,21 @@ async fn main() -> Result<()> {
             format!("{base}/XML_STOPFINDER_REQUEST"),
         )
     };
+    // The fallback: EFA-BW, another base for tests, or `off`.
+    let fallback = match env::var("PUBLIC_WEB_FALLBACK_BASE")
+        .unwrap_or_default()
+        .trim()
+    {
+        "off" => None,
+        "" => Some(feed::BW_BASE.to_owned()),
+        base => Some(base.trim_end_matches('/').to_owned()),
+    }
+    .map(|base| {
+        (
+            format!("{base}/XML_DM_REQUEST"),
+            format!("{base}/XML_STOPFINDER_REQUEST"),
+        )
+    });
     // Usage data and logs: a writable directory, or memory only.
     let data = env::var("PUBLIC_WEB_DATA").unwrap_or_else(|_| "/data".into());
     let data =
@@ -1861,20 +1168,24 @@ async fn main() -> Result<()> {
         client: client(departures_url.starts_with("https://"))?,
         departures_url,
         stops_url,
+        fallback,
+        prefer_fallback_until: Mutex::default(),
         swu_url: swu_base
             .as_ref()
             .map(|base| format!("{base}{}", feed::swu::DEPARTURES_PATH)),
-        swu_stops_url: swu_base.map(|base| format!("{base}{}", feed::swu::STOPS_PATH)),
+        swu_stops_url: swu_base
+            .as_ref()
+            .map(|base| format!("{base}{}", feed::swu::STOPS_PATH)),
         swu_index: Mutex::default(),
+        swu_fleet_url: swu_base.map(|base| format!("{base}{}", feed::swu::VEHICLES_PATH)),
+        swu_fleet: Mutex::default(),
         swu: Mutex::default(),
-        swu_upstream: Mutex::new(Bucket::full(UPSTREAM_PER_MINUTE, now)),
-        swu_backoff_until: Mutex::default(),
+        swu_budget: Budget::new(UPSTREAM_PER_MINUTE, now),
         proxy: proxy()?,
         departures: Mutex::default(),
         stops: Mutex::default(),
         clients: Mutex::default(),
-        upstream: Mutex::new(Bucket::full(UPSTREAM_PER_MINUTE, now)),
-        backoff_until: Mutex::default(),
+        ding_budget: Budget::new(UPSTREAM_PER_MINUTE, now),
         slots: Arc::new(Semaphore::new(UPSTREAM_PARALLEL)),
         pending: Mutex::default(),
         asked: Mutex::default(),
@@ -1896,6 +1207,7 @@ async fn main() -> Result<()> {
         }
     });
     tokio::spawn(refresh_swu_index(Arc::downgrade(&server)));
+    tokio::spawn(refresh_swu_fleet(Arc::downgrade(&server)));
     if server.timetable.is_some() {
         tokio::spawn(refresh_timetable(Arc::downgrade(&server)));
     }
@@ -1912,6 +1224,7 @@ async fn main() -> Result<()> {
     let relay = Router::new()
         .route("/departures", get(departures))
         .route("/swu", get(swu))
+        .route("/swu/vehicles", get(swu_vehicles))
         .route("/stops", get(stops))
         .route("/timetable", get(timetable))
         .route("/status", get(status))
@@ -1946,168 +1259,5 @@ async fn main() -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn proxy_modes_validate_their_trusted_peers() {
-        assert!(parse_proxy("direct", "").unwrap().peers.is_empty());
-        assert_eq!(
-            parse_proxy("cloudflare", "127.0.0.1").unwrap().header,
-            "cf-connecting-ip"
-        );
-        assert_eq!(
-            parse_proxy("forwarded", "::1").unwrap().header,
-            "x-forwarded-for"
-        );
-        assert!(parse_proxy("cloudflare", "").is_err());
-        assert!(parse_proxy("forwarded", "proxy.example").is_err());
-        assert!(parse_proxy("unknown", "").is_err());
-    }
-
-    #[test]
-    fn cloudflare_address_is_accepted_only_from_configured_peer() {
-        let proxy = Proxy {
-            peers: vec!["127.0.0.1".parse().unwrap()],
-            header: "cf-connecting-ip",
-        };
-        let trusted = "127.0.0.1:1234".parse::<SocketAddr>().unwrap();
-        let other = "192.0.2.1:1234".parse::<SocketAddr>().unwrap();
-        let visitor = "198.51.100.10".parse::<IpAddr>().unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(proxy.header, HeaderValue::from_static("198.51.100.10"));
-        headers.insert("x-forwarded-for", HeaderValue::from_static("192.0.2.9"));
-        assert_eq!(client_address(&proxy, trusted, &headers), visitor);
-        assert_eq!(client_address(&proxy, other, &headers), other.ip());
-        headers.append(proxy.header, HeaderValue::from_static("198.51.100.11"));
-        assert_eq!(client_address(&proxy, trusted, &headers), trusted.ip());
-    }
-
-    #[test]
-    fn cache_tracks_both_representations_and_expires_entries() {
-        let mut cache = Cache::default();
-        let now = Instant::now();
-        let answer = Answer {
-            at: now - Duration::from_secs(2),
-            fetched_at: Utc::now(),
-            plain: Bytes::from(vec![0; CACHE_BYTES / 3]),
-            gzip: Bytes::from(vec![0; CACHE_BYTES / 4]),
-            fresh_for: Duration::from_secs(60),
-            keep_for: Duration::from_secs(600),
-        };
-        cache.insert("old".into(), answer.clone());
-        cache.insert(
-            "new".into(),
-            Answer {
-                at: now,
-                ..answer.clone()
-            },
-        );
-        assert!(!cache.entries.contains_key("old"));
-        assert!(cache.entries.contains_key("new"));
-        assert_eq!(cache.bytes, CACHE_BYTES / 3 + CACHE_BYTES / 4);
-        cache.entries.get_mut("new").unwrap().keep_for = Duration::ZERO;
-        cache.prune();
-        assert!(cache.entries.is_empty());
-        assert_eq!(cache.bytes, 0);
-    }
-
-    #[test]
-    fn swu_without_live_data_pauses_and_recovers() {
-        use ding_departures::monitor::State;
-        let at = |minute: i64| {
-            "2026-12-15T15:00:00Z".parse::<DateTime<Utc>>().unwrap()
-                + chrono::TimeDelta::minutes(minute)
-        };
-        let empty = Ok(Bytes::from_static(
-            br#"{"StopPassage":{"State":"no departures found"}}"#,
-        ));
-        let full = Ok(Bytes::from_static(
-            br#"{"StopPassage":{"State":"ok","DepartureData":[{"RouteName":"2"}]}}"#,
-        ));
-        let mut sources = Sources::default();
-        sources.record(Endpoint::Swu, &full, at(0));
-        assert_eq!(sources.health.swu.state, State::Up);
-        // Empty answers: a quiet stop for a while, then no live data.
-        sources.record(Endpoint::Swu, &empty, at(1));
-        sources.record(Endpoint::Swu, &empty, at(6));
-        assert_eq!(sources.health.swu.state, State::Up);
-        assert_eq!(sources.swu_pause(at(6)), None);
-        sources.record(Endpoint::Swu, &empty, at(11));
-        assert_eq!(sources.health.swu.state, State::NoLiveData);
-        assert_eq!(sources.swu_pause(at(12)), Some(240));
-        assert_eq!(sources.swu_pause(at(16)), None);
-        // Departures again: up, no pause.
-        sources.record(Endpoint::Swu, &full, at(16));
-        assert_eq!(sources.health.swu.state, State::Up);
-        assert_eq!(sources.health.swu.outages.len(), 1);
-        // DING failures count for DING only.
-        let failed: Result<Bytes, (String, Option<Duration>)> =
-            Err(("DING request timed out".into(), None));
-        for minute in 20..23 {
-            sources.record(Endpoint::Departures, &failed, at(minute));
-        }
-        assert_eq!(sources.health.ding.state, State::Down);
-        assert_eq!(sources.health.swu.state, State::Up);
-    }
-
-    #[test]
-    fn departure_ttl_grows_when_nothing_leaves_soon() {
-        let ttl =
-            |minutes: i64| departures_ttl(Some(chrono::TimeDelta::minutes(minutes))).as_secs();
-        assert_eq!(ttl(0), 60);
-        assert_eq!(ttl(19), 60);
-        // Capped so the stop is asked again once its departure is 20 min away.
-        assert_eq!(ttl(21), 60);
-        assert_eq!(ttl(23), 2 * 60);
-        assert_eq!(ttl(30), 2 * 60);
-        assert_eq!(ttl(45), 5 * 60);
-        assert_eq!(ttl(60), 5 * 60);
-        assert_eq!(ttl(90), 15 * 60);
-        assert_eq!(ttl(30 * 60), 15 * 60);
-        assert_eq!(departures_ttl(None).as_secs(), 15 * 60);
-    }
-
-    #[test]
-    fn buckets_refill_over_time() {
-        let start = Instant::now();
-        let mut bucket = Bucket::full(2.0, start);
-        assert!(bucket.take(2.0, 1.0, start));
-        assert!(bucket.take(2.0, 1.0, start));
-        assert!(!bucket.take(2.0, 1.0, start));
-        assert!(bucket.take(2.0, 1.0, start + Duration::from_secs(1)));
-        assert!(!bucket.take(2.0, 1.0, start + Duration::from_secs(1)));
-    }
-
-    #[test]
-    fn gzip_is_only_sent_when_accepted() {
-        let mut headers = HeaderMap::new();
-        assert!(!accepts_gzip(&headers));
-        headers.insert(
-            header::ACCEPT_ENCODING,
-            HeaderValue::from_static("br, gzip;q=0.8"),
-        );
-        assert!(accepts_gzip(&headers));
-        headers.insert(
-            header::ACCEPT_ENCODING,
-            HeaderValue::from_static("gzip;q=0, br"),
-        );
-        assert!(!accepts_gzip(&headers));
-    }
-
-    #[test]
-    fn stop_ids_are_checked() {
-        assert!(valid_stop("de:08421:1202"));
-        for id in ["", "1202", "de:08421:1202&x=1", "de:08421:12 02", "../etc"] {
-            assert!(!valid_stop(id), "{id}");
-        }
-    }
-
-    #[test]
-    fn only_english_or_german_is_asked_for() {
-        assert_eq!(language(Some("en")), Language::En);
-        for lang in [None, Some("de"), Some("fr"), Some("en&x=1"), Some("")] {
-            assert_eq!(language(lang), Language::De, "{lang:?}");
-        }
-    }
-}
+#[path = "public_web/tests.rs"]
+mod tests;

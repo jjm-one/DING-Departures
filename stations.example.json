@@ -1,6 +1,6 @@
 {
   "schema": "ding-departures.stations",
-  "version": 1,
+  "version": 2,
   "display": {
     "language": "de",
     "palette": "tricolor",

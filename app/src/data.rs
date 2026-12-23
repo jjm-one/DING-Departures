@@ -222,7 +222,15 @@ pub fn board(
         lines: live.lines,
         departures: live.departures,
         notices: live.notices,
-        pull: Pull::default(),
+        pull: Pull {
+            answer: ding_departures::model::Answer {
+                rejected: live.quality.rejected as u32,
+                duplicates: live.quality.duplicates as u32,
+                ignored_predictions: live.quality.ignored_predictions as u32,
+                ..Default::default()
+            },
+            ..Pull::default()
+        },
         live_missing: Vec::new(),
     })
 }
@@ -324,6 +332,7 @@ impl StopState {
         self.pull.successes += 1;
         self.pull.consecutive_failures = 0;
         self.pull.error = None;
+        self.pull.answer = board.pull.answer;
         board.pull = self.pull.clone();
         self.board = Some(board);
         // Stale once the next answer is overdue by STALE_AFTER, so quiet
@@ -370,20 +379,50 @@ mod tests {
         }
     }
 
-    fn payload(minutes: &[u32]) -> Value {
-        let rows: Vec<Value> = minutes
-            .iter()
-            .map(|minute| {
-                serde_json::json!({
-                    "servingLine": {"number": "2", "direction": "Kuhberg", "motType": "4"},
-                    "dateTime": {"year": 2026, "month": 12, "day": 13, "hour": 13, "minute": minute}
-                })
-            })
-            .collect();
+    /// A departure monitor event of `rapidJSON`: `planned` and `real` are UTC
+    /// times like `2026-12-13T12:04:00Z`.
+    fn event(line: &str, direction: &str, class: u8, planned: &str, real: Option<&str>) -> Value {
+        let mut event = serde_json::json!({
+            "realtimeStatus": if real.is_some() { vec!["MONITORED"] } else { vec![] },
+            "isRealtimeControlled": real.is_some(),
+            "location": {"id": "de:08421:1350:1:A", "properties": {"platform": "A"}},
+            "departureTimePlanned": planned,
+            "transportation": {
+                "number": line,
+                "destination": {"name": direction},
+                "product": {"class": class}
+            }
+        });
+        if let Some(real) = real {
+            event["departureTimeEstimated"] = real.into();
+        }
+        event
+    }
+
+    fn monitor(events: Vec<Value>) -> Value {
         serde_json::json!({
-            "dm": {"points": {"point": {"name": "Ehinger Tor", "ref": {"gid": "de:08421:1350"}}}},
-            "departureList": rows
+            "locations": [{"id": "de:08421:1350", "name": "Ulm, Ehinger Tor",
+                           "disassembledName": "Ehinger Tor"}],
+            "stopEvents": events
         })
+    }
+
+    /// Tram 2 to Kuhberg, `minutes` past 13:00 local time on 13 Dec 2026.
+    fn payload(minutes: &[u32]) -> Value {
+        monitor(
+            minutes
+                .iter()
+                .map(|minute| {
+                    event(
+                        "2",
+                        "Kuhberg",
+                        4,
+                        &format!("2026-12-13T12:{minute:02}:00Z"),
+                        None,
+                    )
+                })
+                .collect(),
+        )
     }
 
     /// Monday 14 December 2026, 15:12:30 at Ehinger Tor: DING's answer and
@@ -430,10 +469,7 @@ mod tests {
                 .all(|row| row.predicted_at.is_none())
         );
         // A current live board wins.
-        let ding = serde_json::json!({
-            "dm": {"points": {"point": {"name": "Ehinger Tor", "ref": {"gid": "de:08421:1350"}}}},
-            "departureList": []
-        });
+        let ding = monitor(Vec::new());
         let live = board(&stop(), LEAD, RUN, &ding, now, now).unwrap();
         state.succeeded(live, now, 10, 100, false, None);
         assert_eq!(
@@ -463,10 +499,7 @@ mod tests {
 
     #[test]
     fn only_stops_in_swus_network_miss_swu_live_times() {
-        let ding = serde_json::json!({
-            "dm": {"points": {"point": {"name": "Ehinger Tor", "ref": {"gid": "de:08421:1350"}}}},
-            "departureList": []
-        });
+        let ding = monitor(Vec::new());
         let now: Time = "2026-12-14T14:12:30Z".parse().unwrap();
         let marked = |state: &mut StopState, swu_down| {
             let mut board = board(&stop(), LEAD, RUN, &ding, now, now).unwrap();
@@ -499,29 +532,19 @@ mod tests {
     #[test]
     fn swu_times_reach_the_board_and_revive_departures_ding_dropped() {
         let now: Time = "2026-12-14T14:12:30Z".parse().unwrap();
-        let at = |hour: u32, minute: u32| serde_json::json!({"year": 2026, "month": 12, "day": 14, "hour": hour, "minute": minute});
         let row = |line: &str, platform: &str, minute: u32, real: Option<u32>| {
-            let mut row = serde_json::json!({
-                "servingLine": {"number": line, "direction": "Ziel", "motType": "5",
-                                "realtime": if real.is_some() { "1" } else { "0" }},
-                "platform": platform,
-                "dateTime": at(15, minute)
-            });
-            if let Some(real) = real {
-                row["realDateTime"] = at(15, real);
-            }
+            let utc = |minute: u32| format!("2026-12-14T14:{minute:02}:00Z");
+            let mut row = event(line, "Ziel", 5, &utc(minute), real.map(utc).as_deref());
+            row["location"]["properties"]["platform"] = platform.into();
             row
         };
-        let ding = serde_json::json!({
-            "dm": {"points": {"point": {"name": "Ehinger Tor", "ref": {"gid": "de:08421:1350"}}}},
-            "departureList": [
-                // DING has line 12 gone at 15:12 and line 2 at 15:12.
-                row("12", "E", 9, Some(12)),
-                row("2", "C", 12, None),
-                row("4", "D", 14, None),
-                row("38", "A", 20, None)
-            ]
-        });
+        let ding = monitor(vec![
+            // DING has line 12 gone at 15:12 and line 2 at 15:12.
+            row("12", "E", 9, Some(12)),
+            row("2", "C", 12, None),
+            row("4", "D", 14, None),
+            row("38", "A", 20, None),
+        ]);
         let swu: Value = serde_json::from_str(r#"{"StopPassage":{"ServiceCategory":"Departures","UpdateInterval":"15 seconds","ContentScope":"Standard","StopNumber":1350,"StopCode":"EHI","StopName":"Ehinger Tor","Limit":5,"OrderedBy":"DepartureTime ascending","State":"ok","CurrentTimestamp":"2026-12-14T15:13:58+01:00","DepartureData":[{"StopPointNumber":"04","StopPointCode":"de:08421:1350:1:E_Bau","PlatformName":"E","VehicleNumber":461,"VehicleCategory":5,"RouteNumber":12,"RouteName":"12","Status":1,"DepartureDirectionText":"Unterweiler","DepartureTimeScheduled":"2026-12-14T15:09:00+01:00","DepartureTimeActual":"2026-12-14T15:13:01+01:00","DepartureCountdown":-57,"DepartureDeviation":241},{"StopPointNumber":"03","StopPointCode":"de:08421:1350:1:B","PlatformName":"B","VehicleNumber":191,"VehicleCategory":5,"RouteNumber":7,"RouteName":"7","Status":1,"DepartureDirectionText":"Jungingen","DepartureTimeScheduled":"2026-12-14T15:11:00+01:00","DepartureTimeActual":"2026-12-14T15:13:19+01:00","DepartureCountdown":-39,"DepartureDeviation":139},{"StopPointNumber":"04","StopPointCode":"de:08421:1350:1:E_Bau","PlatformName":"E","VehicleNumber":186,"VehicleCategory":5,"RouteNumber":7,"RouteName":"7","Status":1,"DepartureDirectionText":"Kasernstraße","DepartureTimeScheduled":"2026-12-14T15:11:00+01:00","DepartureTimeActual":"2026-12-14T15:13:24+01:00","DepartureCountdown":-34,"DepartureDeviation":144},{"StopPointNumber":"01","StopPointCode":"de:08421:1350:1:C","PlatformName":"C","VehicleNumber":60,"VehicleCategory":1,"RouteNumber":2,"RouteName":"2","Status":1,"DepartureDirectionText":"Science Park II","DepartureTimeScheduled":"2026-12-14T15:12:00+01:00","DepartureTimeActual":"2026-12-14T15:13:27+01:00","DepartureCountdown":-31,"DepartureDeviation":87},{"StopPointNumber":"02","StopPointCode":"de:08421:1350:1:D","PlatformName":"D","VehicleNumber":629,"VehicleCategory":5,"RouteNumber":4,"RouteName":"4","Status":1,"DepartureDirectionText":"Wiblingen","DepartureTimeScheduled":"2026-12-14T15:14:00+01:00","DepartureTimeActual":"2026-12-14T15:14:00+01:00","DepartureCountdown":2,"DepartureDeviation":0}]}}"#).unwrap();
         // Without SWU, DING's own view: lines 12 and 2 have gone.
         let mut plain = StopState::default();
@@ -591,11 +614,8 @@ mod tests {
         stop.show_leave_in = Some(false);
         stop.lines.insert("2".into(), vec!["Kuhberg".into()]);
         let mut answer = payload(&[4, 30, 45]);
-        answer["departureList"][1]["servingLine"]["direction"] = "Böfingen".into();
-        answer["departureList"][2]["servingLine"]["number"] = "5".into();
-        answer["servingLines"]["lines"] = serde_json::json!({
-            "mode": {"line": {"number": "RE5", "destination": "Stuttgart"}}
-        });
+        answer["stopEvents"][1]["transportation"]["destination"]["name"] = "Böfingen".into();
+        answer["stopEvents"][2]["transportation"]["number"] = "5".into();
         let result = board(&stop, LEAD, RUN, &answer, now, now).unwrap();
         assert_eq!(stop.walk_minutes, Some(5));
         assert_eq!(result.walk_minutes, None);
@@ -604,7 +624,6 @@ mod tests {
         let catalog = feed::service_catalog(&answer);
         assert_eq!(catalog["2"], ["Böfingen", "Kuhberg"]);
         assert_eq!(catalog["5"], ["Kuhberg"]);
-        assert_eq!(catalog["RE5"], ["Stuttgart"]);
     }
 
     #[test]

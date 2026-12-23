@@ -295,6 +295,21 @@ pub fn tint(urgency: Option<Urgency>, late: bool, time_ms: f64, since_ms: f64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steady_tints_keep_urgency_levels_and_the_grey_of_late_rows() {
+        let steady = |urgency, late| tint(urgency, late, 0.0, f64::INFINITY).unwrap();
+        let strength = |tint: Tint| 1.0 - tint.color.1;
+        let (soon, now, run) = (
+            strength(steady(Some(Urgency::Soon), false)),
+            strength(steady(Some(Urgency::Now), false)),
+            strength(steady(Some(Urgency::Run), false)),
+        );
+        assert!(0.0 < soon && soon < now && now < run, "{soon} {now} {run}");
+        let late = steady(None, true);
+        assert!(late.wash > 0.0 && late.color.0 < 1.0);
+        assert!(tint(None, false, 0.0, f64::INFINITY).is_none());
+    }
     use ding_departures::render::RowBox;
 
     fn layout(keys: &[&str]) -> Layout {

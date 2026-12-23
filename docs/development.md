@@ -6,7 +6,7 @@ The repository is a Cargo workspace. The root package contains the shared librar
 
 | Area                                                               | Responsibility                                                                                                        |
 | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
-| `src/bin/collector.rs`, `src/feed/`, `src/timetable.rs`            | Poll DING, import the GTFS timetable, and write the shared departure dataset.                                         |
+| `src/bin/collector.rs`, `src/feed/`, `src/timetable.rs`            | Poll DING (with failover to EFA-BW), import the GTFS timetable, and write the shared departure dataset.                                         |
 | `src/bin/web/`                                                     | Serve the local board, PNG previews, diagnostics, and panel simulation.                                               |
 | `src/bin/spi.rs`, `src/panel/`, `src/refresh/`                     | Plan panel updates and drive the Waveshare hardware. The planner can run without hardware for the browser simulation. |
 | `src/render/`, `src/typeset.rs`                                    | Draw the board and report layout geometry for browser animation and panel refresh planning.                           |

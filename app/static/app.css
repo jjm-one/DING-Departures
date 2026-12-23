@@ -994,6 +994,35 @@ td.bad {
   object-fit: contain;
 }
 
+.leaf-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.8125rem;
+  color: var(--quiet);
+}
+.leaf-key li {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.leaf-key svg {
+  width: 1.25em;
+  height: 1.25em;
+}
+.leaf-key .electric svg {
+  fill: #0a8f3c;
+}
+.leaf-key .hybrid svg {
+  fill: #1768d1;
+}
+.leaf-key .combustion svg {
+  fill: #8b5a2b;
+}
+
 /* DING down, SWU without real-time information: a quiet footer note. */
 .source-note {
   margin: 0;

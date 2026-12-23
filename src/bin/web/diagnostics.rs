@@ -114,13 +114,31 @@ pub fn panel_status(web: &Web) -> Option<PanelStatus> {
     PanelStatus::load(&web.panel_status).ok()
 }
 
+/// The fields of the diagnostics page's panel form.
+#[derive(serde::Deserialize)]
+pub struct CommandForm {
+    token: Option<String>,
+    action: Option<String>,
+    mode: Option<String>,
+    cycle: Option<String>,
+}
+
+/// Compares two secrets without stopping at the first difference.
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |diff, (x, y)| diff | (x ^ y))
+            == 0
+}
+
 /// `POST /panel/command`: leaves a refresh request for the panel service
 /// next to its status file, then returns to the diagnostics. Only forms of
 /// this site may ask: another site in the browser may not.
 pub async fn command(
     State(web): State<Arc<Web>>,
     headers: axum::http::HeaderMap,
-    body: String,
+    axum::Form(form): axum::Form<CommandForm>,
 ) -> Response {
     use axum::{http::StatusCode, response::IntoResponse};
     let header = |name| {
@@ -141,17 +159,23 @@ pub async fn command(
             && origin
                 .split_once("://")
                 .is_none_or(|(_, rest)| rest != host));
-    let field = |name: &str| {
-        body.split('&')
-            .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
-    };
-    if cross_site || field("token") != Some(web.command_token.as_str()) {
+    let token_ok = form
+        .token
+        .as_deref()
+        .is_some_and(|token| same_secret(token, &web.command_token));
+    if cross_site || !token_ok {
         return (
             StatusCode::FORBIDDEN,
             "Requests only from the diagnostics page: reload it and try again",
         )
             .into_response();
     }
+    let field = |name: &str| match name {
+        "action" => form.action.as_deref(),
+        "mode" => form.mode.as_deref(),
+        "cycle" => form.cycle.as_deref(),
+        _ => None,
+    };
     let Some(action) = field("action").and_then(health::PanelAction::parse) else {
         return (StatusCode::BAD_REQUEST, "Unknown action").into_response();
     };
@@ -463,6 +487,10 @@ fn source_rows(words: &Words, sources: &ding_departures::monitor::Sources) -> Ve
                 format!("{} · {error}", words.when(source.last_failure)),
             ));
         }
+        rows.push(text(
+            &format!("{name}: {}", t("Anfragen / Fehler", "requests / failures")),
+            format!("{} / {}", source.requests, source.failures),
+        ));
         rows.push(text(
             &format!("{name}: {}", t("Verfügbarkeit 24 h", "availability 24 h")),
             source.availability.map_or("—".into(), |share| {
@@ -1436,6 +1464,46 @@ pub async fn page(
                         pull.error.clone().unwrap_or_else(|| "—".into()),
                     ),
                     text(
+                        t("Abfahrten von", "Departures from"),
+                        if pull.answer.fallback {
+                            t(
+                                "EFA-BW (DING antwortet nicht)",
+                                "EFA-BW (DING not answering)",
+                            )
+                        } else {
+                            "DING"
+                        },
+                    ),
+                    text(
+                        t(
+                            "Aussortiert: unplausibel / doppelt / Vorhersage ignoriert",
+                            "Left out: implausible / repeated / prediction ignored",
+                        ),
+                        format!(
+                            "{} / {} / {}",
+                            pull.answer.rejected,
+                            pull.answer.duplicates,
+                            pull.answer.ignored_predictions
+                        ),
+                    ),
+                    text(
+                        t("Mit SWU-Zeit", "With SWU time"),
+                        pull.answer.swu_merged.to_string(),
+                    ),
+                    text(
+                        t(
+                            "Bekannte Linien der Haltestelle",
+                            "Lines the stop advertises",
+                        ),
+                        pull.answer.serving_lines.map_or_else(
+                            || {
+                                t("unbekannt (Abfahrten genügen)", "unknown (from departures)")
+                                    .into()
+                            },
+                            |count| count.to_string(),
+                        ),
+                    ),
+                    text(
                         t("Offline-Fahrplan bis", "Offline timetable through"),
                         board
                             .timetable_through
@@ -1454,6 +1522,15 @@ pub async fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secrets_match_only_when_identical() {
+        assert!(same_secret("abc123", "abc123"));
+        assert!(same_secret("", ""));
+        for other in ["abc124", "abc12", "abc1234", "", "ABC123"] {
+            assert!(!same_secret("abc123", other), "{other}");
+        }
+    }
 
     #[test]
     fn traffic_keeps_an_hour_of_minutes() {

@@ -27,7 +27,7 @@ The board uses a portrait layout on upright phones. On other screens it grows ve
 
 ### Animations and offline use
 
-Animations follow the system's reduced-motion preference on first use. The setting controls walking figures, urgency glows, row changes, notice transitions, and the live signal. With animations off, the board uses still pictograms and the same row tints, steady.
+Animations follow the system's reduced-motion preference on first use. The setting controls walking figures, urgency glows, row changes, notice transitions, and the live signal. With animations off, the board looks the same, with still pictograms and the same row tints (grey for “too late”, increasing red as the time to leave nears), steady. Late minutes are red and early minutes green in both modes.
 
 The service worker caches the app shell and assets for offline use. Departure and search requests still go to the server. An open app can continue showing its last received departures when a request fails.
 
@@ -64,9 +64,11 @@ The diagnostics page shows this browser's anonymous client ID, per stop whether 
 
 For stops in Ulm (`de:08421:…`) and Neu-Ulm (`de:09775:…`), the app also asks `/api/v1/swu` and lays SWU's actual departure times over DING's predictions. A row takes SWU's time when line, scheduled time, and platform match. Cancellations and other operators' services keep DING's data. Without SWU, the app shows DING's times.
 
+SWU names the vehicle on each departure. The board shows its number in the "Vehicle" column, followed by a leaf: green for electric (trams and electric buses), blue for hybrid, brown for combustion only. SWU's vehicle list has no drive field, so the relay reads it from the vehicle category and the model name (`eCitaro`, `Hybrid`; any other model counts as combustion) and serves the result at `/api/v1/swu/vehicles`. Without a number or a known drive nothing is drawn. The upright board leaves the column out where the row has no room. The settings page explains the leaves, and screen readers get the number and drive from the board's text.
+
 The relay reads SWU's stop list daily to map DING stop IDs to SWU stop numbers and has its own request budget and backoff for SWU. Set `PUBLIC_WEB_SWU_BASE=off` to turn SWU off.
 
-The relay forwards the chosen language to DING. It serves gzip when the client accepts it and shares upstream requests for matching concurrent queries. Each endpoint cache allows up to 512 entries and 16 MiB across plain and gzip copies.
+The relay forwards the chosen language to DING and asks the [fallback server](configuration.md#data-sources-and-fallback) when DING fails. It serves gzip when the client accepts it and shares upstream requests for matching concurrent queries. Each endpoint cache allows up to 512 entries and 16 MiB across plain and gzip copies.
 
 ### Request and cache tiers
 

@@ -161,7 +161,7 @@ fn rgba(frame: &render::Frame) -> Vec<u8> {
         None => {
             let colors = frame.colors();
             for ink in &frame.pixels {
-                let color = colors[usize::from(*ink).min(2)];
+                let color = colors[usize::from(*ink).min(5)];
                 out.extend_from_slice(&[color[0], color[1], color[2], 255]);
             }
         }
@@ -355,6 +355,7 @@ impl BoardView {
             page: Some(page),
             animated: motion,
             tinted: true,
+            vehicles: true,
             height: (!fit.portrait).then_some(fit.height),
             row_offset: self.row_offset,
             ..Options::default()
@@ -1044,6 +1045,38 @@ fn status_overlay(context: &CanvasRenderingContext2d, shown: &Rendered, now_ms: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn css_colours_clamp_their_alpha() {
+        assert_eq!(rgba_css((1, 2, 3), 0.5), "rgba(1,2,3,0.500)");
+        assert_eq!(rgba_css((255, 0, 0), 2.0), "rgba(255,0,0,1.000)");
+        assert_eq!(rgba_css((0, 0, 0), -1.0), "rgba(0,0,0,0.000)");
+    }
+
+    #[test]
+    fn a_row_background_fades_from_its_old_tint_to_its_kind() {
+        let from = Tint {
+            color: (1.0, 0.0, 0.0),
+            wash: 1.0,
+        };
+        let state = TintState {
+            kind: Kind::Plain,
+            since: 1000.0,
+            from,
+        };
+        let start = state.current(1000.0);
+        assert_eq!((start.color, start.wash), (from.color, from.wash));
+        // A plain row ends on white with no wash; the fade takes 900 ms.
+        let end = state.current(1000.0 + 900.0);
+        assert_eq!((end.color, end.wash), (WHITE_TINT.color, WHITE_TINT.wash));
+        let after = state.current(1_000_000.0);
+        assert_eq!(
+            (after.color, after.wash),
+            (WHITE_TINT.color, WHITE_TINT.wash)
+        );
+        let middle = state.current(1450.0);
+        assert!(middle.wash > 0.0 && middle.wash < 1.0);
+    }
 
     #[test]
     fn boards_stand_upright_only_on_narrow_tall_areas() {

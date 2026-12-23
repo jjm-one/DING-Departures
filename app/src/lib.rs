@@ -127,6 +127,54 @@ struct App {
     /// Open disclosures in the settings (`stop:<id>`, `services:<id>`), kept
     /// when the list is drawn again.
     open: std::collections::BTreeSet<String>,
+    /// SWU's electric and hybrid vehicles, from the relay.
+    fleet: Fleet,
+}
+
+/// SWU's electric and hybrid vehicles by number.
+#[derive(Default)]
+struct Fleet {
+    drives: std::collections::BTreeMap<u32, ding_departures::feed::swu::Drive>,
+    /// When the list was last asked for (`now_ms`), also after a failure.
+    asked_ms: Option<f64>,
+}
+
+/// The vehicle list is asked for again after this long (the relay reads it
+/// daily).
+const FLEET_MS: f64 = 6.0 * 3_600_000.0;
+
+/// Asks the relay for the vehicle list when it is due.
+fn fetch_fleet() {
+    let due = with(|app| {
+        let due = app.fleet.asked_ms.is_none_or(|at| now_ms() - at > FLEET_MS);
+        if due {
+            app.fleet.asked_ms = Some(now_ms());
+        }
+        due
+    })
+    .unwrap_or(false);
+    if !due {
+        return;
+    }
+    wasm_bindgen_futures::spawn_local(async {
+        let Ok(answer) = api::get(&format!("{}/swu/vehicles", ding_departures::API_V1)).await
+        else {
+            return;
+        };
+        let drives = answer.json["vehicles"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(number, drive)| {
+                Some((
+                    number.parse().ok()?,
+                    serde_json::from_value(drive.clone()).ok()?,
+                ))
+            })
+            .collect();
+        with(|app| app.fleet.drives = drives);
+        refresh_board();
+    });
 }
 
 /// How the board is scrolled to later departures.
@@ -254,6 +302,7 @@ pub fn start() {
         swipe: None,
         scroll: Scroll::default(),
         open: Default::default(),
+        fleet: Fleet::default(),
     };
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     listen();
@@ -385,7 +434,15 @@ fn refresh_board() {
             .stop(&view.stop)
             .zip(app.stops.get(&view.stop))
             .and_then(|(stop, state)| state.shown(stop, walk_lead, run, now))
-            .map(|board| data::snapshot(&board, language, now));
+            .map(|board| {
+                let mut snapshot = data::snapshot(&board, language, now);
+                for row in &mut snapshot.boards[0].departures {
+                    row.drive = row
+                        .fleet
+                        .and_then(|number| app.fleet.drives.get(&number).copied());
+                }
+                snapshot
+            });
         view.update(
             snapshot.as_ref(),
             language,
@@ -587,6 +644,9 @@ fn fetch_departures(id: String) {
         return;
     };
     render_service_options(&id);
+    if ask_swu {
+        fetch_fleet();
+    }
     wasm_bindgen_futures::spawn_local(async move {
         let started = now_ms();
         let result = api::get(&format!(
@@ -1329,15 +1389,4 @@ fn listen() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn routes_parse_from_the_hash() {
-        assert_eq!(Route::parse(""), Route::Home);
-        assert_eq!(Route::parse("#/"), Route::Home);
-        assert_eq!(Route::parse("#/settings"), Route::Settings);
-        assert_eq!(Route::parse("#/debug"), Route::Debug);
-        assert_eq!(Route::parse("#/nowhere"), Route::Home);
-    }
-}
+mod tests;

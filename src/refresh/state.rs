@@ -201,8 +201,8 @@ impl Planner {
         // red is not about to change (or a page has stood too long), and
         // otherwise with the next full refresh made for other reasons.
         // A button press or the timer switch stops at once (the timer
-        // waits for the panel's rest between full refreshes); notice pages
-        // turn as before.
+        // waits for the panel's rest between full refreshes). Notice pages
+        // turn on their own.
         let switch_now = boards > 1
             && self.shown.is_some()
             && (self.pressed

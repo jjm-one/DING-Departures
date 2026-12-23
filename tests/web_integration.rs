@@ -42,7 +42,7 @@ impl Server {
         let now = chrono::Utc::now();
         let later = (now + chrono::TimeDelta::hours(2)).to_rfc3339();
         let json = serde_json::json!({
-            "schema":"ding-station-display.dataset","version":1,"language":"en","palette":"tricolor",
+            "schema":"ding-station-display.dataset","version":2,"language":"en","palette":"tricolor",
             "rotation_seconds":20,"started_at":now,"updated_at":now,
             "timetable":{"checked_at":null,"next_check_at":null,"fetching":false,
                 "error":null,"consecutive_failures":0,"cached_stops":0},
@@ -178,7 +178,7 @@ fn the_v1_board_api_marks_json_binary_and_conditional_responses() {
     let (headers, body) = server.get("/api/v1/dataset", None, "");
     assert!(headers.contains("x-api-version: 1"), "{headers}");
     let snapshot: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(snapshot["version"], 1);
+    assert_eq!(snapshot["version"], 2);
 
     let (headers, body) = server.get("/api/v1/diagnostics", None, "");
     assert!(headers.contains("x-api-version: 1"), "{headers}");
@@ -262,13 +262,6 @@ fn the_default_host_policy_is_loopback_only() {
         let (headers, _) = server.get("/", Some(host), "");
         assert!(headers.starts_with("HTTP/1.1 403"), "{host}: {headers}");
     }
-}
-
-#[test]
-fn wildcard_explicitly_accepts_custom_hosts() {
-    let server = Server::start_with(&[("WEB_ALLOWED_HOSTS", "*")]);
-    let (headers, _) = server.get("/", Some("raspberrypi.local:8080"), "");
-    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
 }
 
 #[test]
@@ -497,6 +490,10 @@ fn diagnostics_buttons_leave_requests_for_the_panel() {
     assert_eq!(request["action"], "partial-card");
     assert_eq!(request["mode"], "white");
     assert_eq!(request["cycle"], "shared");
+    // Percent-encoding is decoded like a browser form would send it.
+    let answer = post("", &format!("token={token}&action=%66%75%6c%6c"));
+    assert!(answer.starts_with("HTTP/1.1 303"), "{answer}");
+    assert!(answer.contains("/debug?sent=full"), "{answer}");
     let origin = format!(
         "Origin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\n",
         server.port

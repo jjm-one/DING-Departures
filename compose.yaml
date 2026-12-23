@@ -18,6 +18,8 @@ services:
     profiles: [web, panel]
     image: ${DING_IMAGE_PREFIX:-ghcr.io/jjm-one/ding-departures}-collector:${DING_IMAGE_TAG:-latest}
     restart: unless-stopped
+    environment:
+      DING_FALLBACK_BASE: ${DING_FALLBACK_BASE:-}
     volumes:
       - board-data:/data
       - type: bind
@@ -63,6 +65,7 @@ services:
       PUBLIC_WEB_METRICS_SECONDS: ${PUBLIC_WEB_METRICS_SECONDS:-900}
       PUBLIC_WEB_PROBE_SECONDS: ${PUBLIC_WEB_PROBE_SECONDS:-300}
       PUBLIC_WEB_TIMETABLE: ${PUBLIC_WEB_TIMETABLE:-}
+      PUBLIC_WEB_FALLBACK_BASE: ${PUBLIC_WEB_FALLBACK_BASE:-}
     volumes:
       # Access and metrics logs (rotated, at most 30 MiB each) and the
       # hashed client counts.

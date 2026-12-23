@@ -133,7 +133,7 @@ fn save(
 }
 
 /// SWU's live times for its own services, laid over DING's departures.
-/// Optional: without SWU the boards show DING's times as before.
+/// Optional: without SWU the boards show DING's times.
 #[derive(Default)]
 struct Swu {
     /// SWU stop numbers by DING stop ID, and when to read the list again.
@@ -245,6 +245,12 @@ fn main() -> Result<()> {
         .collect();
     ids.sort_unstable();
     let client = feed::client().context("building HTTPS client")?;
+    let mut failover = feed::Failover::from_env();
+    // Lines each stop advertises (not just those with a departure soon),
+    // asked for once a day; an unusable answer is tried again in an hour.
+    type Advertised = (Instant, Vec<(String, Vec<String>)>);
+    let mut advertised: std::collections::HashMap<String, Advertised> =
+        std::collections::HashMap::new();
     let previous = storage::snapshot(&data_path).ok();
     let start = Utc::now();
     let tick = Instant::now();
@@ -392,28 +398,80 @@ fn main() -> Result<()> {
             let mut pull = board.pull.clone();
             pull.attempts += 1;
             pull.attempted_at = Some(Utc::now());
-            let payload = feed::request(&client, station, config.display.language);
-            let now = Utc::now();
             // Departures DING sent on in the last minutes stay until SWU's
-            // times are laid over them (see `swu::sharpen`).
-            let result = payload.and_then(|payload| {
-                feed::parse_from(&payload, station, now, now - feed::swu::GRACE).map_err(Into::into)
-            });
+            // times are laid over them (see `swu::sharpen`). If DING does not
+            // answer usefully, the EFA server of Baden-Württemberg does.
+            let result =
+                failover.fetch(&client, station, config.display.language, Utc::now, |now| {
+                    now - feed::swu::GRACE
+                });
+            let now = Utc::now();
             pull.elapsed_ms = Some(tick.elapsed().as_millis() as u64);
             requests.record(now, result.is_ok());
             match &result {
+                Ok(feed::Fetched { fallback: true, .. }) => sources
+                    .ding
+                    .failure(now, "not answering; EFA-BW used instead"),
                 Ok(_) => sources.ding.success(now),
                 Err(failure) => sources.ding.failure(now, &failure.message),
             }
             let interval;
             match result {
-                Ok(mut live) => {
+                Ok(feed::Fetched { mut live, fallback }) => {
+                    pull.answer.fallback = fallback;
+                    if !fallback {
+                        let stale = advertised
+                            .get(&station.id)
+                            .is_none_or(|(at, _)| Instant::now() >= *at);
+                        if stale {
+                            let found = feed::serving_lines(
+                                &client,
+                                feed::DING_BASE,
+                                &station.id,
+                                config.display.language,
+                            )
+                            .map(|payload| feed::parse_serving_lines(&payload))
+                            .unwrap_or_default();
+                            let found: Vec<_> = found.into_iter().collect();
+                            let wait = if found.is_empty() { 3600 } else { 86_400 };
+                            advertised.insert(
+                                station.id.clone(),
+                                (Instant::now() + Duration::from_secs(wait), found),
+                            );
+                        }
+                    }
+                    if let Some((_, found)) = advertised.get(&station.id) {
+                        let known = found
+                            .iter()
+                            .filter(|(line, directions)| {
+                                directions
+                                    .iter()
+                                    .any(|direction| station.matches(line, direction))
+                            })
+                            .map(|(line, _)| line.clone());
+                        live.lines = ding_departures::model::sorted_lines(
+                            live.lines
+                                .iter()
+                                .cloned()
+                                .chain(known)
+                                .collect::<std::collections::BTreeSet<_>>(),
+                        );
+                    }
                     let (passages, swu_missing) = if live.departures.is_empty() {
                         (Vec::new(), false)
                     } else {
                         swu.passages(&client, &station.id, &mut sources)
                     };
-                    feed::swu::sharpen(&mut live.departures, &passages, now);
+                    let merged = feed::swu::sharpen(&mut live.departures, &passages, now);
+                    let quality = live.quality;
+                    pull.answer.rejected = quality.rejected as u32;
+                    pull.answer.duplicates = quality.duplicates as u32;
+                    pull.answer.ignored_predictions = quality.ignored_predictions as u32;
+                    pull.answer.swu_merged = merged as u32;
+                    pull.answer.serving_lines = advertised
+                        .get(&station.id)
+                        .filter(|(_, found)| !found.is_empty())
+                        .map(|(_, found)| found.len() as u32);
                     let scheduled;
                     let rows = if live.departures.is_empty() && schedule.is_some() {
                         scheduled = schedule
@@ -451,6 +509,7 @@ fn main() -> Result<()> {
                     network_available = Instant::now() + Duration::from_secs(1);
                 }
                 Err(failure) => {
+                    pull.answer = Default::default();
                     pull.consecutive_failures = pull.consecutive_failures.saturating_add(1);
                     let backoff = (60u64 << (pull.consecutive_failures - 1).min(4)).min(900);
                     interval = backoff.max(
@@ -565,6 +624,8 @@ mod tests {
             planned_at: now + TimeDelta::minutes(minutes),
             predicted_at: None,
             cancelled: false,
+            fleet: None,
+            drive: None,
         };
         assert_eq!(poll_seconds(&[row(8)], now, Some(4)), 30);
         assert_eq!(poll_seconds(&[row(8)], now, None), 90);
@@ -580,6 +641,8 @@ mod tests {
             planned_at: now + TimeDelta::seconds(seconds),
             predicted_at: None,
             cancelled,
+            fleet: None,
+            drive: None,
         }
     }
 
@@ -620,7 +683,7 @@ mod tests {
     #[test]
     fn offline_board_names_the_source_and_goes_stale_quickly() {
         let config =
-            ding_departures::config::Settings::parse(br#"{"schema":"ding-departures.stations","version":1,"stations":[{"id":"de:08421:1350"}]}"#)
+            ding_departures::config::Settings::parse(br#"{"schema":"ding-departures.stations","version":2,"stations":[{"id":"de:08421:1350"}]}"#)
                 .unwrap();
         let station = &config.stations[0];
         let now = Utc::now();

@@ -37,13 +37,13 @@ Set `DING_IMAGE_TAG=sha-<commit>` in `.env` to run a specific revision. Authenti
 
 ## Data and health
 
-The collector shares the dataset and cached GTFS timetable through the `board-data` volume. It adjusts the polling interval to the departure horizon, applies upstream backoff, and checks for timetable updates daily. If DING is unreachable, the local board and panel use the cached timetable when it is available.
+The collector shares the dataset and cached GTFS timetable through the `board-data` volume. It adjusts the polling interval to the departure horizon, applies upstream backoff, and checks for timetable updates daily. If DING fails, the collector asks the [fallback server](configuration.md#data-sources-and-fallback); if that fails too, the local board and panel use the cached timetable.
 
 The `panel-state` volume stores the panel heartbeat and refresh metadata, and the requests from the diagnostics page's panel buttons. The e-paper service uses its own device mappings and has no network connection.
 
 Docker invokes `/service --health` in each container. The collector checks dataset freshness, the panel checks its heartbeat, and the web services check their HTTP endpoints. A service can report degraded data while still passing its container health check.
 
-The local board exposes diagnostics at `/debug` and `/api/v1/diagnostics`. They report service health, request counts, render times, system metrics, clock status, and timetable checks.
+The local board exposes diagnostics at `/debug` and `/api/v1/diagnostics`. They report service health, per-source availability and request counts, per-stop answer quality, render times, system metrics, clock status, and timetable checks.
 
 ## Panel simulation
 

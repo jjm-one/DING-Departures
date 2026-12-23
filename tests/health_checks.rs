@@ -40,7 +40,7 @@ fn collector_is_healthy_only_with_a_recent_dataset() {
 
     let write = |updated: chrono::DateTime<chrono::Utc>| {
         let json = serde_json::json!({
-            "schema": "ding-station-display.dataset", "version": 1, "language": "de",
+            "schema": "ding-station-display.dataset", "version": 2, "language": "de",
             "palette": "tricolor", "rotation_seconds": 20,
             "started_at": updated, "updated_at": updated,
             "timetable": {"checked_at": null, "next_check_at": null, "fetching": false,

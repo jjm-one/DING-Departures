@@ -1,0 +1,443 @@
+{
+ "version": "11.0.6.72",
+ "locations": [
+  {
+   "id": "de:08421:1350",
+   "isGlobalId": true,
+   "name": "Ulm, Ehinger Tor",
+   "disassembledName": "Ehinger Tor",
+   "coord": [
+    5827238.00336,
+    1111052.99832
+   ],
+   "type": "stop",
+   "parent": {
+    "id": "placeID:8421000:20",
+    "name": "Ulm",
+    "type": "locality"
+   },
+   "assignedStops": [
+    {
+     "id": "de:08421:1350",
+     "isGlobalId": true,
+     "name": "Ulm Ehinger Tor",
+     "disassembledName": "Ehinger Tor",
+     "type": "stop",
+     "coord": [
+      5827238.00336,
+      1111052.99832
+     ],
+     "parent": {
+      "name": "Ulm",
+      "type": "locality"
+     },
+     "productClasses": [
+      4,
+      5,
+      6
+     ],
+     "connectingMode": 100,
+     "properties": {
+      "stopId": "9001350"
+     }
+    }
+   ],
+   "properties": {
+    "stopId": "9001350"
+   }
+  }
+ ],
+ "stopEvents": [
+  {
+   "realtimeStatus": [
+    "MONITORED"
+   ],
+   "isRealtimeControlled": true,
+   "location": {
+    "id": "de:08421:1350:1:D",
+    "isGlobalId": true,
+    "name": "Ulm Ehinger Tor",
+    "disassembledName": "Bstg. D",
+    "type": "platform",
+    "pointType": "PLATFORM",
+    "coord": [
+     5827270.0,
+     1111058.0
+    ],
+    "properties": {
+     "stopId": "9001350",
+     "area": "1",
+     "platform": "D",
+     "platformName": "Bstg. D",
+     "plannedPlatformName": "Bstg. D"
+    },
+    "parent": {
+     "id": "de:08421:1350",
+     "isGlobalId": true,
+     "name": "Ulm Ehinger Tor",
+     "disassembledName": "Ehinger Tor",
+     "type": "stop",
+     "parent": {
+      "name": "Ulm",
+      "type": "locality"
+     },
+     "properties": {
+      "stopId": "9001350"
+     }
+    }
+   },
+   "departureTimePlanned": "2026-12-23T00:10:00Z",
+   "departureTimeBaseTimetable": "2026-12-23T00:10:00Z",
+   "departureTimeEstimated": "2026-12-23T00:10:00Z",
+   "transportation": {
+    "id": "din:87001: :R:j26",
+    "name": "Straßenbahn Linie 1",
+    "disassembledName": "1",
+    "number": "1",
+    "description": "Böfingen - Söflingen",
+    "product": {
+     "id": 5,
+     "class": 4,
+     "name": "Straßenbahn Linie",
+     "iconId": 4
+    },
+    "operator": {
+     "id": "66",
+     "name": "SWU"
+    },
+    "destination": {
+     "id": "9001352",
+     "name": "Theodor-Heuss-Platz",
+     "type": "stop"
+    },
+    "properties": {
+     "isTTB": true,
+     "isSTT": true,
+     "isROP": true,
+     "tripCode": 564,
+     "timetablePeriod": "(FPL 2026)",
+     "lineDisplay": "LINE",
+     "globalId": "de:ding.eu:87001_:",
+     "OperatorURL": "https://www.swu.de",
+     "gtfsTripId": "de:ding.eu:87001_:.din-87-1.2.T0.1026.j26"
+    },
+    "origin": {
+     "id": "9001070",
+     "name": "Ulm Ostpreußenweg",
+     "type": "stop"
+    }
+   },
+   "infos": [
+    {
+     "timestamps": {
+      "creation": "2026-07-24T08:47:00Z"
+     },
+     "priority": "veryHigh",
+     "id": "ems-1013823",
+     "version": 3992852,
+     "type": "stopInfo",
+     "properties": {
+      "publisher": "ems.comm.addinfo",
+      "infoType": "stopInfo",
+      "sourceSystemID": "ding_live_efa_config"
+     },
+     "infoLinks": [
+      {
+       "urlText": "Ehinger Tor: Einschränkungen ab 01.08.2026",
+       "url": "http://nohost",
+       "content": "<div>An der Haltestelle Ulm Ehinger Tor bestehen durch die Umbauma&szlig;nahmen umfangreiche Einschr&auml;nkungen.&nbsp;<br /><br />Ab dem 01.08.2026</div>",
+       "subtitle": "Ehinger Tor: Einschränkungen ab 01.08.2026",
+       "title": "Ehinger Tor: Einschränkungen ab 01.08.2026",
+       "htmlText": "<div>An der Haltestelle Ulm Ehinger Tor bestehen durch die Umbauma&szlig;nahmen umfangreiche Einschr&auml;nkungen.&nbsp;<br /><br />Ab dem 01.08.2026</div>"
+      }
+     ]
+    }
+   ],
+   "properties": {
+    "AVMSTripID": "67710-00010-1"
+   }
+  },
+  {
+   "location": {
+    "id": "de:08421:1350:1:C",
+    "isGlobalId": true,
+    "name": "Ulm Ehinger Tor",
+    "disassembledName": "Bstg. C",
+    "type": "platform",
+    "pointType": "PLATFORM",
+    "coord": [
+     5827223.0,
+     1111096.0
+    ],
+    "properties": {
+     "stopId": "9001350",
+     "area": "1",
+     "platform": "C",
+     "platformName": "Bstg. C",
+     "plannedPlatformName": "Bstg. C"
+    },
+    "parent": {
+     "id": "de:08421:1350",
+     "isGlobalId": true,
+     "name": "Ulm Ehinger Tor",
+     "disassembledName": "Ehinger Tor",
+     "type": "stop",
+     "parent": {
+      "name": "Ulm",
+      "type": "locality"
+     },
+     "properties": {
+      "stopId": "9001350"
+     }
+    }
+   },
+   "departureTimePlanned": "2026-12-23T03:13:00Z",
+   "departureTimeBaseTimetable": "2026-12-23T03:13:00Z",
+   "transportation": {
+    "id": "din:87001: :H:j26",
+    "name": "Straßenbahn Linie 1",
+    "disassembledName": "1",
+    "number": "1",
+    "description": "Söflingen - Böfingen",
+    "product": {
+     "id": 5,
+     "class": 4,
+     "name": "Straßenbahn Linie",
+     "iconId": 4
+    },
+    "operator": {
+     "id": "66",
+     "name": "SWU"
+    },
+    "destination": {
+     "id": "9001070",
+     "name": "Böfingen",
+     "type": "stop"
+    },
+    "properties": {
+     "isTTB": true,
+     "isSTT": true,
+     "isROP": true,
+     "tripCode": 1,
+     "timetablePeriod": "(FPL 2026)",
+     "lineDisplay": "LINE",
+     "globalId": "de:ding.eu:87001_:",
+     "OperatorURL": "https://www.swu.de",
+     "gtfsTripId": "de:ding.eu:87001_:.din-87-1.2.T0.9.j26"
+    },
+    "origin": {
+     "id": "9001352",
+     "name": "Ulm Theodor-Heuss-Platz",
+     "type": "stop"
+    }
+   },
+   "infos": [
+    {
+     "timestamps": {
+      "creation": "2026-07-24T08:47:00Z"
+     },
+     "priority": "veryHigh",
+     "id": "ems-1013823",
+     "version": 3992852,
+     "type": "stopInfo",
+     "properties": {
+      "publisher": "ems.comm.addinfo",
+      "infoType": "stopInfo",
+      "sourceSystemID": "ding_live_efa_config"
+     },
+     "infoLinks": [
+      {
+       "urlText": "Ehinger Tor: Einschränkungen ab 01.08.2026",
+       "url": "http://nohost",
+       "content": "<div>An der Haltestelle Ulm Ehinger Tor bestehen durch die Umbauma&szlig;nahmen umfangreiche Einschr&auml;nkungen.&nbsp;<br /><br />Ab dem 01.08.2026</div>",
+       "subtitle": "Ehinger Tor: Einschränkungen ab 01.08.2026",
+       "title": "Ehinger Tor: Einschränkungen ab 01.08.2026",
+       "htmlText": "<div>An der Haltestelle Ulm Ehinger Tor bestehen durch die Umbauma&szlig;nahmen umfangreiche Einschr&auml;nkungen.&nbsp;<br /><br />Ab dem 01.08.2026</div>"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "location": {
+    "id": "de:08421:1350:1:C",
+    "isGlobalId": true,
+    "name": "Ulm Ehinger Tor",
+    "disassembledName": "Bstg. C",
+    "type": "platform",
+    "pointType": "PLATFORM",
+    "coord": [
+     5827223.0,
+     1111096.0
+    ],
+    "properties": {
+     "stopId": "9001350",
+     "area": "1",
+     "platform": "C",
+     "platformName": "Bstg. C",
+     "plannedPlatformName": "Bstg. C"
+    },
+    "parent": {
+     "id": "de:08421:1350",
+     "isGlobalId": true,
+     "name": "Ulm Ehinger Tor",
+     "disassembledName": "Ehinger Tor",
+     "type": "stop",
+     "parent": {
+      "name": "Ulm",
+      "type": "locality"
+     },
+     "properties": {
+      "stopId": "9001350"
+     }
+    }
+   },
+   "departureTimePlanned": "2026-12-23T03:27:00Z",
+   "departureTimeBaseTimetable": "2026-12-23T03:27:00Z",
+   "transportation": {
+    "id": "din:87002: :H:j26",
+    "name": "Straßenbahn Linie 2",
+    "disassembledName": "2",
+    "number": "2",
+    "description": "Kuhberg - Science Park II",
+    "product": {
+     "id": 5,
+     "class": 4,
+     "name": "Straßenbahn Linie",
+     "iconId": 4
+    },
+    "operator": {
+     "id": "66",
+     "name": "SWU"
+    },
+    "destination": {
+     "id": "9001241",
+     "name": "Botanischer Garten",
+     "type": "stop"
+    },
+    "properties": {
+     "isTTB": true,
+     "isSTT": true,
+     "isROP": true,
+     "tripCode": 425,
+     "timetablePeriod": "(FPL 2026)",
+     "lineDisplay": "LINE",
+     "globalId": "de:ding.eu:87002_:",
+     "OperatorURL": "https://www.swu.de",
+     "gtfsTripId": "de:ding.eu:87002_:.din-87-2.2.T0.1130.j26"
+    },
+    "origin": {
+     "id": "9001352",
+     "name": "Ulm Theodor-Heuss-Platz",
+     "type": "stop"
+    }
+   },
+   "infos": [
+    {
+     "timestamps": {
+      "creation": "2026-07-24T08:47:00Z"
+     },
+     "priority": "veryHigh",
+     "id": "ems-1013823",
+     "version": 3992852,
+     "type": "stopInfo",
+     "properties": {
+      "publisher": "ems.comm.addinfo",
+      "infoType": "stopInfo",
+      "sourceSystemID": "ding_live_efa_config"
+     },
+     "infoLinks": [
+      {
+       "urlText": "Ehinger Tor: Einschränkungen ab 01.08.2026",
+       "url": "http://nohost",
+       "content": "<div>An der Haltestelle Ulm Ehinger Tor bestehen durch die Umbauma&szlig;nahmen umfangreiche Einschr&auml;nkungen.&nbsp;<br /><br />Ab dem 01.08.2026</div>",
+       "subtitle": "Ehinger Tor: Einschränkungen ab 01.08.2026",
+       "title": "Ehinger Tor: Einschränkungen ab 01.08.2026",
+       "htmlText": "<div>An der Haltestelle Ulm Ehinger Tor bestehen durch die Umbauma&szlig;nahmen umfangreiche Einschr&auml;nkungen.&nbsp;<br /><br />Ab dem 01.08.2026</div>"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "location": {
+    "id": "de:08421:1350:1:C",
+    "isGlobalId": true,
+    "name": "Ulm Ehinger Tor",
+    "disassembledName": "Bstg. C",
+    "type": "platform",
+    "pointType": "PLATFORM",
+    "coord": [
+     5827223.0,
+     1111096.0
+    ],
+    "properties": {
+     "stopId": "9001350",
+     "area": "1",
+     "platform": "C",
+     "platformName": "Bstg. C",
+     "plannedPlatformName": "Bstg. C"
+    },
+    "parent": {
+     "id": "de:08421:1350",
+     "isGlobalId": true,
+     "name": "Ulm Ehinger Tor",
+     "disassembledName": "Ehinger Tor",
+     "type": "stop",
+     "parent": {
+      "name": "Ulm",
+      "type": "locality"
+     },
+     "properties": {
+      "stopId": "9001350"
+     }
+    }
+   },
+   "departureTimePlanned": "2026-12-23T03:40:00Z",
+   "departureTimeBaseTimetable": "2026-12-23T03:40:00Z",
+   "transportation": {
+    "id": "din:87002: :H:j26",
+    "name": "Straßenbahn Linie 2",
+    "disassembledName": "2",
+    "number": "2",
+    "description": "Kuhberg - Science Park II",
+    "product": {
+     "id": 5,
+     "class": 4,
+     "name": "Straßenbahn Linie",
+     "iconId": 4
+    },
+    "operator": {
+     "id": "66",
+     "name": "SWU"
+    },
+    "destination": {
+     "id": "9001241",
+     "name": "Botanischer Garten",
+     "type": "stop"
+    },
+    "properties": {
+     "isTTB": true,
+     "isSTT": true,
+     "isROP": true,
+     "tripCode": 425,
+     "timetablePeriod": "(FPL 2026)",
+     "lineDisplay": "LINE",
+     "globalId": "de:ding.eu:87002_:",
+     "OperatorURL": "https://www.swu.de",
+     "gtfsTripId": "de:ding.eu:87002_:.din-87-2.2.T0.1130.j26"
+    },
+    "origin": {
+     "id": "9001352",
+     "name": "Ulm Theodor-Heuss-Platz",
+     "type": "stop"
+    }
+   },
+   "infos": [],
+   "realtimeStatus": [
+    "TRIP_CANCELLED"
+   ],
+   "isRealtimeControlled": true
+  }
+ ]
+}

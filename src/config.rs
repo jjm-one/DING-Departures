@@ -67,8 +67,12 @@ pub enum Palette {
 
 /// Schema identifier for station configuration files.
 pub const STATIONS_SCHEMA: &str = "ding-departures.stations";
-/// Supported station configuration version.
-pub const STATIONS_VERSION: u16 = 1;
+/// Current station configuration version. Version 1 files are still read;
+/// they may carry the per-stop `leave_in.walk_lead_minutes`, which version 2
+/// replaced by `display.walk_lead_minutes`.
+pub const STATIONS_VERSION: u16 = 2;
+/// The oldest station configuration version still read.
+const STATIONS_OLDEST: u16 = 1;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,7 +102,7 @@ pub struct Display {
     /// The e-paper panel (`display.panel`).
     pub panel: PanelSettings,
     /// Minutes before the time to leave when the walking figure begins, for
-    /// all stops. Unset: the first stop's former `leave_in.walk_lead_minutes`,
+    /// all stops. Unset: the first stop's `leave_in.walk_lead_minutes` (version 1 files),
     /// else 10.
     pub walk_lead_minutes: Option<u16>,
     /// Minutes the board shows "run" after the time to leave, before "too
@@ -188,8 +192,8 @@ pub fn default_run_minutes() -> u16 {
 pub struct LeaveIn {
     /// Minutes to walk, including any boarding buffer.
     pub minutes: u16,
-    /// Deprecated: the walking-figure lead is board-wide now
-    /// (`display.walk_lead_minutes`). Still read from older files.
+    /// Version 1 only: the walking-figure lead is board-wide now
+    /// (`display.walk_lead_minutes`).
     #[serde(default)]
     pub walk_lead_minutes: Option<u16>,
     /// Whether to show and apply the configured walking time.
@@ -290,9 +294,16 @@ impl Settings {
             settings.schema
         );
         ensure!(
-            settings.version == STATIONS_VERSION,
-            "unsupported station version {}; expected {STATIONS_VERSION}",
+            (STATIONS_OLDEST..=STATIONS_VERSION).contains(&settings.version),
+            "unsupported station version {}; expected {STATIONS_OLDEST} or {STATIONS_VERSION}",
             settings.version
+        );
+        ensure!(
+            settings.version == STATIONS_OLDEST
+                || settings.stations.iter().all(|station| station
+                    .leave_in
+                    .is_none_or(|leave_in| leave_in.walk_lead_minutes.is_none())),
+            "leave_in.walk_lead_minutes is gone in version 2: use display.walk_lead_minutes"
         );
         ensure!(
             (5..=3600).contains(&settings.display.rotation_seconds),
@@ -527,5 +538,20 @@ mod tests {
         assert_eq!(any.title(Some("DING name")), "Uni Süd");
         assert_eq!(night.title(Some("DING name")), "DING name");
         assert_eq!(night.title(None), "de:08421:1350");
+    }
+
+    #[test]
+    fn version_two_drops_the_per_stop_walk_lead_but_version_one_keeps_it() {
+        let file = |version: u8| {
+            format!(
+                r#"{{"schema":"ding-departures.stations","version":{version},"stations":[
+                {{"id":"de:08421:1019","leave_in":{{"minutes":5,"walk_lead_minutes":7}}}}]}}"#
+            )
+        };
+        let old = Settings::parse(file(1).as_bytes()).unwrap();
+        assert_eq!(old.stations[0].walk_lead, 7);
+        let error = Settings::parse(file(2).as_bytes()).unwrap_err().to_string();
+        assert!(error.contains("display.walk_lead_minutes"), "{error}");
+        assert!(Settings::parse(file(3).as_bytes()).is_err());
     }
 }

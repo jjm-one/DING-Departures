@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 fn base() -> Value {
     json!({
         "schema": "ding-departures.stations",
-        "version": 1,
+        "version": 2,
         "stations": [{"id": "de:08421:1350"}]
     })
 }
@@ -40,12 +40,12 @@ fn station_schema_and_version_are_required() {
     input["schema"] = json!("ding-departures.other");
     assert!(parse(&input).is_err());
     let mut input = base();
-    input["version"] = json!(2);
+    input["version"] = json!(3);
     assert!(
         parse(&input)
             .unwrap_err()
             .to_string()
-            .contains("unsupported station version 2")
+            .contains("unsupported station version 3")
     );
     input.as_object_mut().unwrap().remove("version");
     assert!(parse(&input).is_err());

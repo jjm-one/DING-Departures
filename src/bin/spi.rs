@@ -794,9 +794,9 @@ static COMMAND: AtomicBool = AtomicBool::new(false);
 /// Checks every second whether the diagnostics page left a new request.
 fn watch_for_commands(path: PathBuf) {
     thread::spawn(move || {
-        let mut seen = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+        let mut seen = storage::FileStamp::of(&path);
         loop {
-            let modified = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+            let modified = storage::FileStamp::of(&path);
             if modified.is_some() && modified != seen {
                 seen = modified;
                 COMMAND.store(true, Ordering::Relaxed);

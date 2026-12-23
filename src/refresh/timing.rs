@@ -131,6 +131,8 @@ mod tests {
             planned_at: now + TimeDelta::minutes(minutes),
             predicted_at: None,
             cancelled,
+            fleet: None,
+            drive: None,
         };
         let board = |walk, rows| Board {
             id: "de:08421:1350".into(),

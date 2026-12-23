@@ -199,3 +199,50 @@ pub fn property(object: &JsValue, name: &str) -> Option<JsValue> {
         .ok()
         .filter(|value| !value.is_undefined() && !value.is_null())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_states_read_the_state_and_its_start() {
+        let (state, since) = source_state("down; since=2026-12-15T15:00:00Z");
+        assert_eq!(state, "down");
+        assert_eq!(since, Some("2026-12-15T15:00:00Z".parse().unwrap()));
+        assert_eq!(source_state(" up "), ("up".into(), None));
+        assert_eq!(source_state("down; since=soon"), ("down".into(), None));
+        assert_eq!(source_state(""), (String::new(), None));
+    }
+
+    #[test]
+    fn sources_report_what_is_down() {
+        let state = |name: &str| Some((name.to_owned(), None));
+        let sources = Sources {
+            ding: state("up"),
+            swu: state("no_live_data"),
+        };
+        assert!(sources.swu_down());
+        assert!(!sources.ding_down());
+        let sources = Sources {
+            ding: state("down"),
+            swu: state("up"),
+        };
+        assert!(sources.ding_down());
+        assert!(!sources.swu_down());
+        let unknown = Sources::default();
+        assert!(!unknown.ding_down() && !unknown.swu_down());
+    }
+
+    #[test]
+    fn client_ids_are_32_hex_digits() {
+        assert!(valid_client_id("0123456789abcdefABCDEF0123456789"));
+        for bad in [
+            "",
+            "abc",
+            "0123456789abcdef0123456789abcdeg",
+            "0123456789abcdef0123456789abcdef0",
+        ] {
+            assert!(!valid_client_id(bad), "{bad}");
+        }
+    }
+}

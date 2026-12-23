@@ -27,6 +27,15 @@ struct Ding {
 
 impl Ding {
     fn start() -> Self {
+        Self::start_as(false)
+    }
+
+    /// A stand-in whose departure monitor and stop finder always fail.
+    fn broken() -> Self {
+        Self::start_as(true)
+    }
+
+    fn start_as(broken: bool) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let departures = Arc::new(AtomicUsize::new(0));
@@ -35,7 +44,7 @@ impl Ding {
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let (d, s) = (d.clone(), s.clone());
-                thread::spawn(move || answer(stream, &d, &s));
+                thread::spawn(move || answer(stream, &d, &s, broken));
             }
         });
         Self {
@@ -46,7 +55,7 @@ impl Ding {
     }
 }
 
-fn answer(mut stream: TcpStream, departures: &AtomicUsize, searches: &AtomicUsize) {
+fn answer(mut stream: TcpStream, departures: &AtomicUsize, searches: &AtomicUsize, broken: bool) {
     let mut request = Vec::new();
     let mut buffer = [0; 4096];
     while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -80,7 +89,12 @@ fn answer(mut stream: TcpStream, departures: &AtomicUsize, searches: &AtomicUsiz
         let _ = stream.write_all(&archive);
         return;
     }
-    let (status, extra, body) = if line.contains("/XML_DM_REQUEST") {
+    let (status, extra, body) = if broken && line.contains("/XML_") {
+        if line.contains("/XML_DM_REQUEST") {
+            departures.fetch_add(1, Ordering::SeqCst);
+        }
+        ("503 Service Unavailable", "", "{}".to_owned())
+    } else if line.contains("/XML_DM_REQUEST") {
         departures.fetch_add(1, Ordering::SeqCst);
         if line.contains("1351") {
             thread::sleep(Duration::from_millis(300));
@@ -94,7 +108,7 @@ fn answer(mut stream: TcpStream, departures: &AtomicUsize, searches: &AtomicUsiz
         } else {
             let rows: Vec<String> = (0..40)
                 .map(|n| format!(
-                    r#"{{"servingLine":{{"number":"{n}","direction":"Kuhberg Schulzentrum","motType":"4"}},"dateTime":{{"year":"2030","month":"1","day":"1","hour":"12","minute":"{}"}}}}"#,
+                    r#"{{"departureTimePlanned":"2030-01-01T11:{:02}:00Z","transportation":{{"number":"{n}","destination":{{"name":"Kuhberg Schulzentrum"}},"product":{{"class":4}}}}}}"#,
                     n % 60
                 ))
                 .collect();
@@ -102,7 +116,7 @@ fn answer(mut stream: TcpStream, departures: &AtomicUsize, searches: &AtomicUsiz
                 "200 OK",
                 "",
                 format!(
-                    r#"{{"dm":{{"points":{{"point":{{"name":"Ulm, Ehinger Tor","ref":{{"gid":"de:08421:1350"}}}}}}}},"departureList":[{}]}}"#,
+                    r#"{{"locations":[{{"id":"de:08421:1350","name":"Ulm, Ehinger Tor"}}],"stopEvents":[{}]}}"#,
                     rows.join(",")
                 ),
             )
@@ -113,6 +127,12 @@ fn answer(mut stream: TcpStream, departures: &AtomicUsize, searches: &AtomicUsiz
             "200 OK",
             "",
             r#"{"StopPassage":{"State":"ok","DepartureData":[{"StopPointCode":"de:08421:1350:1:C","PlatformName":"C","RouteName":"2","DepartureTimeScheduled":"2030-01-01T12:02:00+01:00","DepartureTimeActual":"2030-01-01T12:01:30+01:00"}]}}"#.to_owned(),
+        )
+    } else if line.contains("/vehicle/attributes/BaseData") {
+        (
+            "200 OK",
+            "",
+            r#"{"VehicleAttributes":{"VehicleData":[{"VehicleNumber":301,"VehicleCategory":5,"ModelData":{"Model":"eCitaro"}},{"VehicleNumber":101,"VehicleCategory":5,"ModelData":{"Model":"O530G Hybrid"}},{"VehicleNumber":909,"VehicleCategory":5,"ModelData":{"Model":"Daily 70C"}}]}}"#.to_owned(),
         )
     } else if line.contains("/stop/attributes/BaseData") {
         (
@@ -190,6 +210,11 @@ impl Drop for Server {
 
 impl Server {
     fn start(ding: &Ding) -> Self {
+        Self::start_with(ding, None)
+    }
+
+    /// With `fallback` as the fallback EFA server; without one, no fallback.
+    fn start_with(ding: &Ding, fallback: Option<&Ding>) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
             "ding-public-{}-{}",
@@ -217,6 +242,12 @@ impl Server {
             .env(
                 "PUBLIC_WEB_SWU_BASE",
                 format!("http://127.0.0.1:{}/mobility/v1", ding.port),
+            )
+            .env(
+                "PUBLIC_WEB_FALLBACK_BASE",
+                fallback.map_or("off".to_owned(), |fallback| {
+                    format!("http://127.0.0.1:{}/efa", fallback.port)
+                }),
             )
             .env("PUBLIC_WEB_DATA", root.join("data"))
             .env(
@@ -333,7 +364,7 @@ fn departures_are_relayed_and_shared_between_viewers() {
     assert!(head.starts_with("http/1.1 200"), "{head}");
     assert!(head.contains("x-fetched-at: "));
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["departureList"].as_array().unwrap().len(), 40);
+    assert_eq!(json["stopEvents"].as_array().unwrap().len(), 40);
     // A second viewer gets the same answer without asking DING again,
     // compressed if the browser accepts it.
     let (head, body) = server.get(
@@ -439,7 +470,7 @@ fn a_stop_is_asked_for_at_most_once_a_minute_in_any_language() {
     assert!(head.contains("x-stale: 1"), "{head}");
     assert!(head.contains("x-refresh-after: "), "{head}");
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert!(json["departureList"].is_array());
+    assert!(json["stopEvents"].is_array());
     assert_eq!(ding.departures.load(Ordering::SeqCst), 1);
     let (_, body) = server.get("/api/status", "");
     let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -586,4 +617,48 @@ fn stop_timetables_come_from_the_archive_for_offline_boards() {
     let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
     assert_eq!(status["timetable"]["available"], true);
     assert_eq!(status["timetable"]["reads"], 2);
+}
+
+#[test]
+fn the_fallback_server_answers_while_ding_fails() {
+    let ding = Ding::broken();
+    let backup = Ding::start();
+    let server = Server::start_with(&ding, Some(&backup));
+    let (head, body) = server.get("/api/departures?stop=de%3A08421%3A1350", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["stopEvents"].as_array().unwrap().len(), 40);
+    assert_eq!(ding.departures.load(Ordering::SeqCst), 1);
+    assert_eq!(backup.departures.load(Ordering::SeqCst), 1);
+    // Another stop goes straight to the fallback while DING is known to fail.
+    let (head, _) = server.get("/api/departures?stop=de%3A08421%3A1351", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert_eq!(ding.departures.load(Ordering::SeqCst), 1);
+    assert_eq!(backup.departures.load(Ordering::SeqCst), 2);
+    let (_, body) = server.get("/api/status", "");
+    let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["counters"]["fallback_answers"], 2);
+    assert_eq!(status["counters"]["fallback_failures"], 0);
+}
+
+#[test]
+fn without_a_fallback_a_failing_ding_gives_an_error() {
+    let ding = Ding::broken();
+    let server = Server::start(&ding);
+    let (head, _) = server.get("/api/departures?stop=de%3A08421%3A1350", "");
+    assert!(head.starts_with("http/1.1 503"), "{head}");
+}
+
+#[test]
+fn electric_and_hybrid_vehicles_are_listed_by_number() {
+    let ding = Ding::start();
+    let server = Server::start(&ding);
+    thread::sleep(Duration::from_millis(500));
+    let (head, body) = server.get("/api/v1/swu/vehicles", "");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        json["vehicles"],
+        serde_json::json!({"101": "hybrid", "301": "electric", "909": "combustion"})
+    );
 }

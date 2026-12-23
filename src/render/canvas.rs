@@ -23,6 +23,13 @@ pub const BLACK: u8 = 1;
 /// The accent ink: red on black/white/red panels, dark grey with the
 /// greyscale palette. Monochrome frames draw it in black.
 pub const ACCENT: u8 = 2;
+/// Green, for early running; only smooth browser frames use it. Greyscale
+/// frames draw it in dark grey, monochrome frames in black.
+pub const GOOD: u8 = 3;
+/// Blue, for hybrid vehicles; smooth browser frames only, like [`GOOD`].
+pub const HYBRID: u8 = 4;
+/// Brown, for combustion vehicles; smooth browser frames only, like [`GOOD`].
+pub const COMBUSTION: u8 = 5;
 
 /// Panel resolution. The layout is designed for 800 × 480 and drawn as
 /// vectors at any resolution with the same 5:3 shape, so a 640 × 384 panel
@@ -60,13 +67,13 @@ impl Default for Resolution {
 }
 
 /// Display colours of the three inks (white, black, accent) per palette.
-pub fn colors(palette: Palette) -> [[u8; 3]; 3] {
-    let accent = match palette {
-        Palette::Tricolor => [255, 0, 0],
-        Palette::Grayscale => [128, 128, 128],
-        Palette::Monochrome => [0, 0, 0],
+pub fn colors(palette: Palette) -> [[u8; 3]; 6] {
+    let (accent, good, hybrid, combustion) = match palette {
+        Palette::Tricolor => ([255, 0, 0], [0, 150, 60], [23, 104, 209], [139, 90, 43]),
+        Palette::Grayscale => ([128, 128, 128], [64, 64, 64], [96, 96, 96], [32, 32, 32]),
+        Palette::Monochrome => ([0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]),
     };
-    [[255, 255, 255], [0, 0, 0], accent]
+    [[255, 255, 255], [0, 0, 0], accent, good, hybrid, combustion]
 }
 /// Highest supersampling factor for browser previews (1 = panel resolution).
 pub const MAX_SCALE: usize = 3;
@@ -185,7 +192,7 @@ pub(super) fn segment(x: f32, y: f32, x2: f32, y2: f32) -> Option<Path> {
 
 /// A drawn board: one ink per pixel, optionally with grey levels for browsers.
 pub struct Frame {
-    /// Inks ([`WHITE`], [`BLACK`], [`ACCENT`]), row by row.
+    /// Inks ([`WHITE`], [`BLACK`], [`ACCENT`], [`GOOD`], [`HYBRID`], [`COMBUSTION`]), row by row.
     pub pixels: Vec<u8>,
     /// Device size in pixels: the logical 800 × 480 layout times `scale`.
     pub width: usize,
@@ -222,7 +229,7 @@ impl Frame {
     }
 
     /// Display colours of this frame's inks.
-    pub fn colors(&self) -> [[u8; 3]; 3] {
+    pub fn colors(&self) -> [[u8; 3]; 6] {
         colors(self.palette)
     }
 
@@ -256,7 +263,9 @@ impl Frame {
         if !(0..self.width as i32).contains(&x) || !(0..self.height as i32).contains(&y) {
             return;
         }
-        let color = if color == ACCENT && self.palette == Palette::Monochrome {
+        let color = if matches!(color, ACCENT | GOOD | HYBRID | COMBUSTION)
+            && self.palette == Palette::Monochrome
+        {
             BLACK
         } else {
             color

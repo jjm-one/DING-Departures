@@ -11,7 +11,7 @@ DING Departures uses one renderer for the local board, the public app, and the e
 | Leave in   | Whole minutes until it is time to walk. Appears when walking guidance is enabled for the stop.                                                        |
 | Notices    | DING service notices with a current-page/total-pages counter.                                                                                         |
 
-Live departures show whether the service is on time (`pünktlich`), late (`+n min`), early (`−n min`), or cancelled. Departures without live data, from the offline timetable, or from stale data show `laut Plan` with the scheduled time. Delays, early departures, and cancellations are black, like every value in a row, so the panel updates them with a partial refresh. Cancelled rows also use a strikethrough. Red marks only rows to leave for within the next minutes, status headings, notice titles, and offline or stale data.
+Live departures show whether the service is on time (`pünktlich`), late (`+n min`), early (`−n min`), or cancelled. Departures without live data, from the offline timetable, or from stale data show `laut Plan` with the scheduled time. On the panel and the local board, delays, early departures, and cancellations are black, like every value in a row, so the panel updates them with a partial refresh. The public app colours late minutes red and early minutes green, with or without animations. Cancelled rows also use a strikethrough. Red marks only rows to leave for within the next minutes, status headings, notice titles, and offline or stale data.
 
 ## Walking guidance
 

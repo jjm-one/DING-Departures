@@ -227,6 +227,8 @@ pub(crate) fn sample(now: Time, minutes: &[i64]) -> Snapshot {
             planned_at: now + chrono::TimeDelta::minutes(minutes),
             predicted_at: None,
             cancelled: false,
+            fleet: None,
+            drive: None,
         })
         .collect();
     Snapshot {
@@ -282,6 +284,8 @@ mod tests {
             planned_at: now + chrono::TimeDelta::minutes(9),
             predicted_at: Some(now + chrono::TimeDelta::minutes(9)),
             cancelled: false,
+            fleet: None,
+            drive: None,
         };
         let snapshot = Snapshot {
             schema: DATA_SCHEMA.into(),
@@ -358,6 +362,8 @@ mod tests {
             planned_at: now + chrono::TimeDelta::minutes(minutes),
             predicted_at: None,
             cancelled: false,
+            fleet: None,
+            drive: None,
         };
         let mut cancelled = row("3", 1);
         cancelled.cancelled = true;

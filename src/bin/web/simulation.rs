@@ -24,7 +24,7 @@ use ding_departures::{
     render,
 };
 use serde::Deserialize;
-use std::{collections::HashMap, sync::Arc, time::SystemTime};
+use std::{collections::HashMap, sync::Arc};
 
 /// How far ahead the simulation looks.
 const HORIZON: TimeDelta = TimeDelta::minutes(60);
@@ -32,7 +32,7 @@ const CACHED_RUNS: usize = 6;
 
 /// A finished simulation, kept until the data or the panel changes.
 pub struct Simulation {
-    stamp: Option<(SystemTime, u64)>,
+    stamp: Option<ding_departures::storage::FileStamp>,
     model: Model,
     configured: Model,
     partial: bool,
@@ -202,7 +202,7 @@ fn run(
         "partial": setup.partial,
         "minimum": setup.minimum,
         "palette": palette,
-        "colors": render::colors(palette),
+        "colors": &render::colors(palette)[..3],
         "width": resolution.width,
         "height": resolution.height,
         "from": from.timestamp(),

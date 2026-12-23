@@ -207,6 +207,7 @@ fn departure(
     height: f32,
     walking: bool,
     lang: Language,
+    (tinted, vehicles): (bool, bool),
 ) {
     let middle = (top + height / 2.0).round();
     let first = (top + height * 0.34).round();
@@ -273,13 +274,23 @@ fn departure(
     x += text_width(&planned, SMALL, true);
     let planned_end = x;
     x += 10.0;
-    let (status, style) = status_text(row, lang, CAPTION, CAPTION);
+    // The vehicle goes at the end of the line, if there is room left.
+    let (status, style) = status_text(row, lang, CAPTION, CAPTION, tinted);
+    let tag = if vehicles && row.fleet.is_some() && row.drive.is_some() {
+        VEHICLE_WIDTH - 12.0
+    } else {
+        0.0
+    };
+    let room = x + text_width(&status, CAPTION, true).ceil() + 8.0 + tag <= right;
+    if room && tag > 0.0 {
+        vehicle_tag(frame, row, right, second, CAPTION);
+    }
     frame.text(
         &status,
         x,
         second,
         Text {
-            width: right - x,
+            width: right - x - if room { tag } else { 0.0 },
             min_size: CAPTION,
             ..style
         },
@@ -379,28 +390,14 @@ pub fn render_portrait(
     } else {
         notice_top - 4.0
     };
-    let slots = ((bottom - ROWS_TOP) / MIN_ROW).floor().max(1.0);
-    let row_height = ((bottom - ROWS_TOP) / slots).floor();
+    let (slots, row_height) = row_slots(ROWS_TOP, bottom, MIN_ROW);
     layout.list = Rect {
         x: 0.0,
         y: ROWS_TOP,
         width: PORTRAIT_WIDTH,
         height: bottom - ROWS_TOP,
     };
-    let removes = board.and_then(|board| {
-        (board.too_late == TooLate::Remove && !options.keep_too_late && now < board.stale_at)
-            .then_some(board.walk_minutes)
-            .flatten()
-    });
-    let run = board.map_or(crate::config::DEFAULT_RUN_MINUTES, |board| {
-        board.run_minutes
-    });
-    let rows: Vec<&Departure> = board
-        .into_iter()
-        .flat_map(|board| &board.departures)
-        .filter(|row| row.effective() > now)
-        .filter(|row| removes.is_none_or(|minutes| !too_late(row, now, minutes, run)))
-        .collect();
+    let (rows, run) = shown_rows(board, now, options.keep_too_late);
     layout.slots = slots as usize;
     layout.rows_total = rows.len();
     let rows: Vec<&Departure> = rows
@@ -419,7 +416,15 @@ pub fn render_portrait(
                 BLACK,
             );
         }
-        departure(&mut frame, row, top, row_height, walking, lang);
+        departure(
+            &mut frame,
+            row,
+            top,
+            row_height,
+            walking,
+            lang,
+            (options.tinted, options.vehicles),
+        );
         let middle = (top + row_height / 2.0).round();
         let mut placed = RowBox {
             key: format!(

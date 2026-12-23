@@ -36,6 +36,31 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+/// Identifies one version of a file. Writers replace files by renaming, which
+/// gives every version a new inode, so a rewrite is noticed even within the
+/// same timestamp tick and at the same size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    /// Last modification time.
+    pub modified: std::time::SystemTime,
+    /// Size in bytes.
+    pub len: u64,
+    inode: u64,
+}
+
+impl FileStamp {
+    /// The stamp of `path`, if it can be read.
+    pub fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+            inode: meta.ino(),
+        })
+    }
+}
+
 /// Reads a JSON file.
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
@@ -75,6 +100,20 @@ mod tests {
         assert_eq!(value["a"], 2);
         let files: Vec<_> = fs::read_dir(&directory.0).unwrap().collect();
         assert_eq!(files.len(), 1, "temporary file left behind");
+    }
+
+    #[test]
+    fn a_rewrite_changes_the_stamp_even_at_the_same_size() {
+        let directory = directory("stamp");
+        let path = directory.0.join("value.json");
+        assert_eq!(FileStamp::of(&path), None);
+        write_json(&path, &serde_json::json!({"a": 1})).unwrap();
+        let first = FileStamp::of(&path).unwrap();
+        assert_eq!(FileStamp::of(&path), Some(first));
+        write_json(&path, &serde_json::json!({"a": 2})).unwrap();
+        let second = FileStamp::of(&path).unwrap();
+        assert_eq!(first.len, second.len);
+        assert_ne!(first, second, "same size, new version");
     }
 
     #[test]

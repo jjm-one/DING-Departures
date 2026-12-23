@@ -18,6 +18,8 @@ pub const BASE_URL: &str = "https://api.swu.de/mobility/v1";
 pub const DEPARTURES_PATH: &str = "/stop/passage/Departures";
 /// Every stop with its platforms.
 pub const STOPS_PATH: &str = "/stop/attributes/BaseData";
+/// SWU's vehicle list, with `ContentScope=extended`.
+pub const VEHICLES_PATH: &str = "/vehicle/attributes/BaseData";
 /// Rows asked for: enough for the board's next hour at a busy stop.
 pub const LIMIT: u16 = 40;
 /// Largest answer accepted, in bytes; the full stop list is the large one.
@@ -36,6 +38,8 @@ pub struct Passage {
     pub scheduled: Time,
     /// Departure as SWU expects or saw it.
     pub actual: Time,
+    /// SWU's number of the vehicle on the trip.
+    pub vehicle: Option<u32>,
 }
 
 /// The stop's ID in DING's form (`de:08421:1350`) from a platform code
@@ -74,6 +78,47 @@ pub fn stop_index(payload: &Value) -> BTreeMap<String, u32> {
         }
     }
     index
+}
+
+pub use crate::model::Drive;
+
+/// The drive of a vehicle. SWU's list has no field for it, so this reads
+/// the vehicle category (1: tram) and the model name (`eCitaro`, `Hybrid`);
+/// a vehicle with a model that does not read electric or hybrid has a
+/// combustion engine, one without a model is left out.
+pub fn drive(category: Option<u64>, model: &str) -> Option<Drive> {
+    let lower = model.to_lowercase();
+    if lower.contains("hybrid") {
+        return Some(Drive::Hybrid);
+    }
+    let electric_name = lower.contains("electric")
+        || lower.contains("elektro")
+        || lower.contains("ecitaro")
+        || (model.starts_with('e') && model.chars().nth(1).is_some_and(char::is_uppercase));
+    if category == Some(1) || electric_name {
+        Some(Drive::Electric)
+    } else if model.is_empty() {
+        None
+    } else {
+        Some(Drive::Combustion)
+    }
+}
+
+/// The vehicles of SWU's vehicle list, by number.
+pub fn fleet(payload: &Value) -> BTreeMap<u32, Drive> {
+    let data = &payload["VehicleAttributes"]["VehicleData"];
+    let vehicles = data
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(data));
+    vehicles
+        .iter()
+        .filter_map(|vehicle| {
+            let number = u32::try_from(vehicle["VehicleNumber"].as_u64()?).ok()?;
+            let model = vehicle["ModelData"]["Model"].as_str().unwrap_or("").trim();
+            Some((number, drive(vehicle["VehicleCategory"].as_u64(), model)?))
+        })
+        .collect()
 }
 
 /// SWU's number for a DING stop: from the stop list when there is one,
@@ -131,6 +176,9 @@ pub fn passages(payload: &Value, id: &str) -> Vec<Passage> {
                     .to_owned(),
                 scheduled: time("DepartureTimeScheduled")?,
                 actual: time("DepartureTimeActual")?,
+                vehicle: row["VehicleNumber"]
+                    .as_u64()
+                    .and_then(|number| u32::try_from(number).ok()),
             })
         })
         .collect()
@@ -180,16 +228,23 @@ fn only<'a>(passages: &[&'a Passage], keep: impl Fn(&Passage) -> bool) -> Option
 /// between several SWU rows of the same line and minute (both directions at
 /// once, say): the platform first, then the direction; if neither does,
 /// DING's time stays. Cancelled rows are left alone; SWU does not report
-/// cancellations. Returns how many rows took SWU's time.
+/// cancellations. A passage serves one departure only, and one whose actual
+/// time is [`MAX_DEVIATION`] or more from its schedule is not believed.
+/// Returns how many rows took SWU's time.
 pub fn merge(departures: &mut [Departure], passages: &[Passage]) -> usize {
     let mut merged = 0;
+    let mut taken = vec![false; passages.len()];
     for row in departures.iter_mut().filter(|row| !row.cancelled) {
         let candidates: Vec<&Passage> = passages
             .iter()
-            .filter(|passage| {
-                same_line(&passage.line, &row.line)
+            .enumerate()
+            .filter(|(index, passage)| {
+                !taken[*index]
+                    && same_line(&passage.line, &row.line)
                     && (passage.scheduled - row.planned_at).num_seconds().abs() < 60
+                    && (passage.actual - passage.scheduled).abs() < MAX_DEVIATION
             })
+            .map(|(_, passage)| passage)
             .collect();
         let chosen = match candidates.as_slice() {
             [one] => Some(*one),
@@ -207,7 +262,14 @@ pub fn merge(departures: &mut [Departure], passages: &[Passage]) -> usize {
             }
         };
         if let Some(passage) = chosen {
+            if let Some(index) = passages
+                .iter()
+                .position(|other| std::ptr::eq(other, passage))
+            {
+                taken[index] = true;
+            }
             row.predicted_at = Some(passage.actual);
+            row.fleet = passage.vehicle;
             merged += 1;
         }
     }
@@ -216,6 +278,9 @@ pub fn merge(departures: &mut [Departure], passages: &[Passage]) -> usize {
     }
     merged
 }
+
+/// SWU times further from the timetable than this are not believed.
+pub const MAX_DEVIATION: chrono::TimeDelta = chrono::TimeDelta::hours(3);
 
 /// How long after DING's time a departure is kept for SWU: SWU lists
 /// vehicles until they actually leave, often after DING dropped them.
@@ -275,6 +340,8 @@ mod tests {
             planned_at: at(planned),
             predicted_at: predicted.map(at),
             cancelled: false,
+            fleet: None,
+            drive: None,
         }
     }
 
@@ -460,6 +527,7 @@ mod tests {
             direction: direction.into(),
             scheduled: at("2026-12-16T08:31:00+01:00"),
             actual: at(actual),
+            vehicle: None,
         };
         let both = [
             passage("Kasernstraße", "2026-12-16T08:31:30+01:00"),
@@ -481,6 +549,7 @@ mod tests {
             direction: String::new(),
             scheduled: at("2026-12-14T15:11:00+01:00"),
             actual: at("2026-12-14T15:13:00+01:00"),
+            vehicle: None,
         };
         let mut rows = vec![row("7", "–", "2026-12-14T15:11:00+01:00", None)];
         assert_eq!(merge(&mut rows, &[passage("B"), passage("E")]), 0);
@@ -556,5 +625,57 @@ mod tests {
             next_departure(&payload, at("2026-12-14T15:13:30+01:00")),
             Some(at("2026-12-14T15:14:00+01:00"))
         );
+    }
+
+    #[test]
+    fn a_passage_serves_one_departure_and_absurd_times_are_ignored() {
+        let passage = |actual: &str| Passage {
+            line: "2".into(),
+            platform: "C".into(),
+            direction: "Ziel".into(),
+            scheduled: at("2026-12-14T15:12:00+01:00"),
+            actual: at(actual),
+            vehicle: None,
+        };
+        // Two DING rows, one SWU row: the first row takes it, the other keeps DING's.
+        let mut rows = [
+            row("2", "C", "2026-12-14T15:12:00+01:00", None),
+            row("2", "D", "2026-12-14T15:12:00+01:00", None),
+        ];
+        let one = [passage("2026-12-14T15:14:00+01:00")];
+        assert_eq!(merge(&mut rows, &one), 1);
+        assert_eq!(
+            rows.iter().filter(|row| row.predicted_at.is_some()).count(),
+            1
+        );
+        // A time a day off is no time.
+        let mut rows = [row("2", "C", "2026-12-14T15:12:00+01:00", None)];
+        assert_eq!(merge(&mut rows, &[passage("2026-12-15T15:14:00+01:00")]), 0);
+        assert_eq!(rows[0].predicted_at, None);
+    }
+
+    #[test]
+    fn vehicles_are_matched_to_their_trips_and_classified_by_drive() {
+        let payload: Value = serde_json::from_str(SAMPLE).unwrap();
+        let mut payload = payload;
+        payload["StopPassage"]["DepartureData"][1]["VehicleNumber"] = 53.into();
+        let passages = passages(&payload, "de:08421:1350");
+        let mut rows = [row("2", "C", "2026-12-14T15:12:00+01:00", None)];
+        assert_eq!(merge(&mut rows, &passages), 1);
+        assert_eq!(rows[0].fleet, Some(53));
+
+        let list = serde_json::json!({"VehicleAttributes": {"VehicleData": [
+            {"VehicleNumber": 41, "VehicleCategory": 1, "ModelData": {"Model": "Combino NGT 6 UL"}},
+            {"VehicleNumber": 101, "VehicleCategory": 5, "ModelData": {"Model": "O530G Hybrid"}},
+            {"VehicleNumber": 301, "VehicleCategory": 5, "ModelData": {"Model": "eCitaro"}},
+            {"VehicleNumber": 909, "VehicleCategory": 5, "ModelData": {"Model": "Daily 70C"}},
+            {"VehicleNumber": 312, "VehicleCategory": null, "ModelData": {"Model": null}}
+        ]}});
+        let fleet = fleet(&list);
+        assert_eq!(fleet.get(&41), Some(&Drive::Electric));
+        assert_eq!(fleet.get(&101), Some(&Drive::Hybrid));
+        assert_eq!(fleet.get(&301), Some(&Drive::Electric));
+        assert_eq!(fleet.get(&909), Some(&Drive::Combustion));
+        assert_eq!(fleet.get(&312), None);
     }
 }

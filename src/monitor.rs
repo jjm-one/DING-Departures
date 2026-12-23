@@ -62,6 +62,12 @@ pub struct Source {
     pub last_error: Option<String>,
     /// Failures since the last good answer.
     pub consecutive_failures: u32,
+    /// Requests and failures since start.
+    #[serde(default)]
+    pub requests: u64,
+    /// Failed requests since start.
+    #[serde(default)]
+    pub failures: u64,
     /// Share of good answers over the last 24 hours, 0–100.
     pub availability: Option<f64>,
     /// The latest outages, newest first.
@@ -104,6 +110,8 @@ impl Source {
     }
 
     fn result(&mut self, now: Time, ok: bool) {
+        self.requests += 1;
+        self.failures += u64::from(!ok);
         self.results.push_back((now, ok));
         while self.results.len() > RESULTS
             || self

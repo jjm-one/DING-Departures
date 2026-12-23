@@ -25,10 +25,12 @@ pub(super) enum Icon {
     Offline,
     Schedule,
     Clock,
+    /// A leaf: the drive of a vehicle.
+    Leaf,
 }
 
 impl Icon {
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 14] = [
         Self::Tram,
         Self::Bus,
         Self::Train,
@@ -42,6 +44,7 @@ impl Icon {
         Self::Offline,
         Self::Schedule,
         Self::Clock,
+        Self::Leaf,
     ];
 
     pub(super) fn data(self) -> &'static str {
@@ -55,6 +58,7 @@ impl Icon {
             Self::Now => icons::NOW,
             Self::Late => icons::LATE,
             Self::Notice => icons::NOTICE,
+            Self::Leaf => icons::LEAF,
             Self::Signal => icons::SIGNAL,
             Self::Offline => icons::OFFLINE,
             Self::Schedule => icons::SCHEDULE,
